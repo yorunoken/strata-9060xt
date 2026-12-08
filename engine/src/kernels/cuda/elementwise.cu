@@ -1,5 +1,6 @@
 // src/kernels/cuda/elementwise.cu - P2.S5's glue kernels.  See the header for why each exists.
 #include "strata/kernels/elementwise.hpp"
+#include "route_hits_publish.cuh"
 #include "strata/kernels/dp4a.hpp"
 
 #include "strata/kernels/bf16_bits.hpp"
@@ -510,7 +511,7 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
 
 // The fence after the doorbell's ring: 0.2.x HIP only (#697: on RDNA4 the volatile store alone can sit in L2 until the stream syncs).
 // STRATA_PEER_AUTONOMOUS (the second card polls this word over PCIe) wants it on CUDA too; every other CUDA run keeps the kernel it had.
-static int doorbell_fence_after() {
+int doorbell_fence_after() {
 #if defined(__HIPCC__)
     return 1;
 #else
@@ -538,23 +539,7 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
 __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                             const int32_t* __restrict__ d_res, int n_expert, int n, int k,
                                             float* x_out, int32_t* ids_out, uint32_t* seq, int fence_after) {
-    int any_miss = 0;
-    if ((int) threadIdx.x < k) {
-        const int32_t id = ids[threadIdx.x];
-        ids_out[threadIdx.x] = id;
-        if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
-    }
-    if (__syncthreads_or(any_miss)) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-        __threadfence_system();
-    } else if ((int) threadIdx.x < k) {
-        __threadfence_system();
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
-        if (fence_after) __threadfence_system();
-    }
+    rhp::doorbell_publish_res_block(x, ids, d_res, n_expert, n, k, x_out, ids_out, seq, fence_after);
 }
 
 // #649 (HIP, STRATA_DOORBELL_STORE=1): the same publish, but the ring is STORED (the step's own number, known at

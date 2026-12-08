@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
+#include "route_hits_publish.cuh"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cfloat>
@@ -213,50 +214,10 @@ template <int NE, int K>
 __launch_bounds__(256, 1)
 __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                                   int n_tok) {
-    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
-    constexpr int V = NE / 32;
     const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
     if (tk >= n_tok) return;
-    logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
-    const int lane = threadIdx.x;
-    float values[V];
-#pragma unroll
-    for (int i = 0; i < V; ++i) {
-        values[i] = logits[lane + i * 32];
-        if (__isnanf(values[i])) values[i] = -FLT_MAX;
-    }
-    float sel_logit = -FLT_MAX;
-    float top0_logit = -FLT_MAX;
-#pragma unroll
-    for (int rank = 0; rank < K; ++rank) {
-        float best = values[0];
-        int expert = lane;
-#pragma unroll
-        for (int i = 1; i < V; ++i) {
-            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
-        }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-        }
-        if (rank == 0) top0_logit = best;
-        if ((expert & 31) == lane) {
-#pragma unroll
-            for (int i = 0; i < V; ++i) {
-                if (lane + i * 32 == expert) values[i] = -INFINITY;   // unrolled register mask: no dynamic values[expert / 32] local-memory spill
-            }
-            ids[rank] = expert;
-        }
-        if (rank == lane) sel_logit = best;
-    }
-    const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
-    float selected_sum = w_raw;
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
-    selected_sum = max(selected_sum, 6.103515625e-5f);
-    if (lane < K) weights[lane] = w_raw / selected_sum;
+    rhp::route_topk_logits_row<NE, K>(logits + (size_t) tk * NE, ids + (size_t) tk * K, weights + (size_t) tk * K,
+                                      (int) threadIdx.x);
 }
 #endif
 bool valid(const void* p, size_t bytes) {

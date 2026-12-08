@@ -23,6 +23,17 @@ bool native_moe_combine_hits_supported(const float* parts, const float* shared, 
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream);
+/// Scale the unscaled shared row by sigmoid(shared_gate[t]) before the final add.
+void native_moe_combine_multi_hits_added_gated(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
+                                               const float* weights, const float* shared, const float* shared_gate, float* output,
+                                               int64_t n_embd, int64_t k, int n_tok, void* stream);
+/// STRATA_ROWS_COMBINE=1: the hits-added combine (gated when `shared_gate` is given) reading the CPU pool's rows straight
+/// from the mapped `rows` after waiting for *wait_flag >= wait_value - what copy_rows_from_mapped_after leaves in the parts
+/// (a hit row 0, a miss row the CPU's), so the same output without that launch.
+void native_moe_combine_multi_hits_mapped(const float* rows, const float* hits, const int32_t* dst, const int32_t* count,
+                                          const float* weights, const float* shared, const float* shared_gate, float* output,
+                                          int64_t n_embd, int64_t k, int n_tok, const uint32_t* wait_flag, uint32_t wait_value,
+                                          void* stream);
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream);
 /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus

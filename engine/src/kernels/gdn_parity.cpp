@@ -585,10 +585,10 @@ int main(int argc, char** argv) {
         check(cudaMemset(d_z, 0, zdummy.size() * 4), "lz0");
         int lb_bad = 0, lb_n = 0;
         bool launched = true;
+        std::vector<float> a(st0.size()), b(st0.size());
         for (int nk = 1; nk <= MT && launched; ++nk) {
             check(cudaMemcpy(d_nk, &nk, 4, cudaMemcpyHostToDevice), "lnk1");
             check(cudaMemcpy(d_a, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice), "lca");
-            check(cudaMemcpy(d_b, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice), "lcb2");
             for (int l = 0; l < L; ++l) {   // the reference: the per-layer calls
                 float* stl = d_a + (size_t) l * stride;
                 strata::kernels::gdn_conv_commit(stl + conv_off, d_qkv + (size_t) l * MT * C, C, d_nk, nullptr);
@@ -596,17 +596,20 @@ int main(int argc, char** argv) {
                                                      d_bt + (size_t) l * MT * h_v, d_z, d_gm, 1e-6f, d_y, h_k, h_v, MT, d_nk,
                                                      nullptr, MT);
             }
-            launched = strata::kernels::gdn_commit_layers(d_b, stride, conv_off, d_qkv, (int64_t) MT * C, d_h, (int64_t) MT * C,
-                                                          d_g, d_bt, (int64_t) MT * h_v, C, h_k, h_v, MT, L, d_nk, nullptr);
-            if (!launched) break;
-            check(cudaDeviceSynchronize(), "lsync");
-            std::vector<float> a(st0.size()), b(st0.size());
             check(cudaMemcpy(a.data(), d_a, a.size() * 4, cudaMemcpyDeviceToHost), "lda");
-            check(cudaMemcpy(b.data(), d_b, b.size() * 4, cudaMemcpyDeviceToHost), "ldb");
-            ++lb_n;
-            if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0 || std::memcmp(a.data(), st0.data(), a.size() * 4) == 0) {
-                std::printf("    *** gdn_commit_layers n_keep=%d differs from the per-layer commit (or wrote nothing) ***\n", nk);
-                ++lb_bad;
+            for (int blocks : {0, 8, 32, 64, 128, 3840, 3841}) {
+                check(cudaMemcpy(d_b, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice), "lcb2");
+                launched = strata::kernels::gdn_commit_layers(
+                    d_b, stride, conv_off, d_qkv, (int64_t) MT * C, d_h, (int64_t) MT * C, d_g, d_bt,
+                    (int64_t) MT * h_v, C, h_k, h_v, MT, L, d_nk, nullptr, blocks);
+                if (!launched) break;
+                check(cudaMemcpy(b.data(), d_b, b.size() * 4, cudaMemcpyDeviceToHost), "ldb");
+                ++lb_n;
+                if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0 || std::memcmp(a.data(), st0.data(), a.size() * 4) == 0) {
+                    std::printf("    *** gdn_commit_layers blocks=%d n_keep=%d differs from the per-layer commit (or wrote nothing) ***\n",
+                                blocks, nk);
+                    ++lb_bad;
+                }
             }
         }
         cudaFree(d_a); cudaFree(d_b); cudaFree(d_h); cudaFree(d_qkv); cudaFree(d_g); cudaFree(d_bt); cudaFree(d_z);

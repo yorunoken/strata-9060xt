@@ -26,6 +26,10 @@ void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float*
 void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* output,
                                  int n_cols, int groups, int n_rows, float epsilon, void* stream);
 
+// Zero groups broadcasts gamma. The drafter can request 256 threads even for wide rows.
+void native_qsa_rms_norm_256(const float* input, const float* gamma, float* output, int n_cols, int groups,
+                             int n_rows, float epsilon, void* stream);
+
 // attn/output [head_dim,n_head]; q_full [2*head_dim,n_head], each row is
 // [query channels, gate channels]. Output is attn*sigmoid(second-half gate).
 // Exact output==attn is supported; all other spans must be disjoint.

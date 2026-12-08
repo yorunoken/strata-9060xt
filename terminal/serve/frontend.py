@@ -551,6 +551,48 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
     return messages
 
 
+# STRATA_HOIST_CHAT_DIR=1 (opt-in): Codex desktop gives every chat outside a project its own new folder
+# (<home>/Documents/Codex/<date>/<name>) and names it early in a long developer message, so two new chats share the
+# prompt only up to that name and the rest of the message, ~19k tokens with its tools and AGENTS.md, is read again.
+# In system and developer messages the folder becomes $CHAT_DIR, said once at the end of that message: a new chat
+# reads again only from there.  The message is the same on every turn of a chat, so later turns keep the cache.
+_CHAT_DIR = re.compile(r"(?<![\w.~/-])/(?:[^/\s\"'`<>]+/)*?Documents/Codex/\d{4}-\d{2}-\d{2}/[A-Za-z0-9][\w-]*")
+
+
+def join_leading_system(messages: list[dict]) -> list[dict]:
+    """The leading system (and developer) messages with text content as one system message, joined by blank lines."""
+    lead = 0
+    while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
+        lead += 1
+    if lead < 2:
+        return messages
+    return [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}] + messages[lead:]
+
+
+def hoist_chat_dirs(messages: list[dict]) -> list[dict]:
+    """STRATA_HOIST_CHAT_DIR=1 (opt-in): Codex desktop names each projectless chat's own folder (~/Documents/Codex/
+    <date>/<slug>) inside its long leading developer messages, so two new chats shared the prompt only up to the end
+    of the system prompt and tools, the engine's root checkpoint.  Each such folder in a system or developer message
+    becomes $CHAT_DIR ($CHAT_DIR_2, ...), the leading ones join the system message (as on the Responses route), and a
+    user message right after it says where the folders are: the root checkpoint then holds the whole shared block.
+    Off, with no folder, or with a text that already says $CHAT_DIR, the messages are returned unchanged."""
+    if os.environ.get("STRATA_HOIST_CHAT_DIR") != "1":
+        return messages
+    texts = [m["content"] for m in messages if m["role"] == "system" and isinstance(m["content"], str)]
+    if not any(_CHAT_DIR.search(t) for t in texts) or any("$CHAT_DIR" in t for t in texts):
+        return messages
+    names = {}
+
+    def name(match):
+        return names.setdefault(match.group(0), "$CHAT_DIR" + (f"_{len(names) + 1}" if names else ""))
+    messages = join_leading_system([dict(m, content=_CHAT_DIR.sub(name, m["content"]))
+                                    if m["role"] == "system" and isinstance(m["content"], str) else m for m in messages])
+    said = (f"($CHAT_DIR above is this chat's folder: {next(iter(names))})" if len(names) == 1 else
+            "(The folders named above: " + "\n".join(f"{n} is {p}" for p, n in names.items()) + ")")
+    at = 1 if messages and messages[0]["role"] == "system" else 0
+    return messages[:at] + [{"role": "user", "content": said}] + messages[at:]
+
+
 def _late_system_to_user(messages: list[dict]) -> list[dict]:
     """The chat template takes a system message only at the start ("System message must be at the beginning").
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
@@ -790,7 +832,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             kwargs.update(effort_kwargs(v))
     if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
         kwargs = dict(_OFF_KWARGS)
-    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+    return _env_to_user(_late_system_to_user(hoist_chat_dirs(messages))), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
@@ -2184,10 +2226,22 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
+            # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
+            # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
+            # an inline quote of the tag.  Quoting the tag in inline code is one backtick; the old pair rule made the answer reasoning and the reply empty.
+            return False
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
-            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
+            # EMPTY-0229: the parity is taken from the tracked state, as `_in_code` does, not from the backticks of `head`: a delta that holds a closing
+            # fence, the tag on the next line and the answer (several tokens at once, MTP drafts) counted that fence's three backticks as an open span
+            # when the fence's own opener had gone out in an earlier delta, and the thinking never ended (the same text in one piece, or token by token, ended it).
+            snap = self._snap()
+            self._track(self.buf[:i])
+            line_now, ticks_now = self.line, self.ticks
+            self._restore(snap)
+            if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
                 if not after.strip():
                     return None
                 return after.lstrip().startswith("`")

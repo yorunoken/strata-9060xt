@@ -34,6 +34,8 @@ macro(strata_hip_pf_own)
     set(_strata_pf_own_sources
       src/prefill/moe_fused.cu
       src/prefill/moe_fused_iq.cu
+      src/prefill/native_w11_v2.cu
+      src/prefill/dense_i8.cu
       src/prefill/moe_fused_iq_q36.cu
       src/prefill/moe_f16_kq.cu
       src/prefill/moe_p1a.cu
@@ -43,6 +45,11 @@ macro(strata_hip_pf_own)
     target_include_directories(strata_pf_own PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml" PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(strata_pf_own PRIVATE GGML_USE_HIP=1)
     target_link_libraries(strata_pf_own PUBLIC strata_quant hip::host roc::hipblas)
+    add_executable(w11_bench EXCLUDE_FROM_ALL src/prefill/w11_bench.cpp)
+    target_link_libraries(w11_bench PRIVATE strata_pf_own)
+    add_executable(hip_dense_i8 EXCLUDE_FROM_ALL tests/hip/dense_i8.cpp)
+    target_link_libraries(hip_dense_i8 PRIVATE strata_prefill)
+    target_sources(strata_prefill PRIVATE src/prefill/dense_i8.cpp)
     target_link_libraries(strata_prefill PUBLIC strata_pf_own)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_FUSED=1)
     set(_strata_pf_tests_lib strata_pf_own)

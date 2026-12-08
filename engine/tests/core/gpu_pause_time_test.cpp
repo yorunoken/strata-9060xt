@@ -55,10 +55,11 @@ int main() {
 
     gpu(proc(3), "41945", "954\n");                                  // one GPU, as the driver writes it
     CHECK(gpu_pause_ms(r.c_str(), 3) == 954);
-    gpu(proc(3), "17288", "0\n");                                    // a second GPU: summed
+    gpu(proc(3), "17288", "0\n");                                    // a newly opened GPU
     CHECK(gpu_pause_ms(r.c_str(), 3) == 954);
-    put(proc(3) + "/stats_17288/evicted_ms", "15\n");
-    CHECK(gpu_pause_ms(r.c_str(), 3) == 969);
+    put(proc(3) + "/stats_17288/evicted_ms", "954\n");               // both GPUs counted the same pause
+    CHECK(gpu_pause_ms(r.c_str(), 3) == 954);
+    put(proc(3) + "/stats_17288/evicted_ms", "969\n");               // either GPU can have the larger counter
     put(proc(3) + "/stats_17288/cu_occupancy", "12\n");              // other counters beside it are not read
     CHECK(gpu_pause_ms(r.c_str(), 3) == 969);
 

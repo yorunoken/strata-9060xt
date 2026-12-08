@@ -23,6 +23,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/dp4a.hpp"   // strata_spin_pause
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cstddef>
@@ -105,13 +106,24 @@ __global__ void combine_k10_vec4(const float4* __restrict__ parts4, const float*
     sum.w += sh.w;
     output4[c4] = sum;
 }
+// MAPPED (STRATA_ROWS_COMBINE): parts4 is the CPU pool's mapped rows; each block waits for *wait_flag >= wait_value
+// (copy_rows_from_mapped_after's wait) and reads a miss row there, a hit row as 0 + the GPU's row - the values the copy
+// kernel would have left in the parts, so the same sums with one launch fewer.
+template<bool GATED, bool MAPPED = false>
 __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restrict__ hits4,
                                       const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
                                       const float* __restrict__ weights, const float4* __restrict__ shared4,
-                                      float4* __restrict__ output4, int64_t n4) {
+                                      float4* __restrict__ output4, int64_t n4, const float* __restrict__ shared_gate,
+                                      const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0) {
     const int64_t tk = blockIdx.y;
     __shared__ int hit_mask;
-    if (threadIdx.x == 0) hit_mask = 0;
+    if (threadIdx.x == 0) {
+        hit_mask = 0;
+        if constexpr (MAPPED) {
+            while (*wait_flag < wait_value) strata_spin_pause();
+            __threadfence_system();
+        }
+    }
     __syncthreads();
     const int nh = *count;
     for (int h = threadIdx.x; h < nh; h += blockDim.x) {
@@ -127,21 +139,41 @@ __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const f
     output4 += tk * n4;
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
+    const auto part = [&](int expert) -> float4 {
+        if constexpr (MAPPED) {
+            if ((mask >> expert) & 1) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            return const_cast<const float4*>(reinterpret_cast<const volatile float4*>(parts4))[int64_t(expert) * n4 + c4];
+        } else {
+            return parts4[int64_t(expert) * n4 + c4];
+        }
+    };
     const float w0 = __ldg(weights + 0);
-    float4 p0 = parts4[c4];
+    float4 p0 = part(0);
     if (mask & 1) { const float4 hh = hits4[c4]; p0.x += hh.x; p0.y += hh.y; p0.z += hh.z; p0.w += hh.w; }
     float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
 #pragma unroll
     for (int expert = 1; expert < KU; ++expert) {
         const float w = __ldg(weights + expert);
-        float4 p = parts4[int64_t(expert) * n4 + c4];
+        float4 p = part(expert);
         if ((mask >> expert) & 1) { const float4 hh = hits4[int64_t(expert) * n4 + c4]; p.x += hh.x; p.y += hh.y; p.z += hh.z; p.w += hh.w; }
         sum.x = fmaf(p.x, w, sum.x);
         sum.y = fmaf(p.y, w, sum.y);
         sum.z = fmaf(p.z, w, sum.z);
         sum.w = fmaf(p.w, w, sum.w);
     }
-    const float4 sh = shared4[c4];
+    float4 sh = shared4[c4];
+    if constexpr (GATED) {
+        // Round the four products as sigmoid_scale_rows_vec4_kernel did before the shared add.
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+        const float g = __fdividef(1.0f, 1.0f + __expf(-__ldg(shared_gate + tk)));
+#if defined(__HIPCC__)
+        sh.x *= g; sh.y *= g; sh.z *= g; sh.w *= g;
+#else
+        sh = make_float4(__fmul_rn(sh.x, g), __fmul_rn(sh.y, g), __fmul_rn(sh.z, g), __fmul_rn(sh.w, g));
+#endif
+    }
     sum.x += sh.x;
     sum.y += sh.y;
     sum.z += sh.z;
@@ -188,17 +220,42 @@ bool native_moe_combine_hits_supported(const float* parts, const float* shared, 
     return k == KU && shared != nullptr && n_tok >= 1 && n_tok <= kVerifyMaxT && n_embd > 0 && (n_embd & 3) == 0 &&
            (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0;
 }
+template<bool GATED, bool MAPPED = false>
+static void combine_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
+                               const float* weights, const float* shared, const float* shared_gate, float* output,
+                               int64_t n_embd, int64_t k, int n_tok, void* stream,
+                               const uint32_t* wait_flag = nullptr, uint32_t wait_value = 0) {
+    if (!stream || (GATED && !shared_gate) || (MAPPED && !wait_flag) ||
+        !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
+        throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens (16 in a wide build)");
+    const int64_t n4 = n_embd >> 2;
+    combine_k10_vec4_hits<GATED, MAPPED><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
+        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4, shared_gate,
+        reinterpret_cast<const volatile uint32_t*>(wait_flag), wait_value);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream) {
-    if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
-        throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens (16 in a wide build)");
-    const int64_t n4 = n_embd >> 2;
-    combine_k10_vec4_hits<<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
-        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    combine_hits_added<false>(parts, hits, dst, count, weights, shared, nullptr, output, n_embd, k, n_tok, stream);
+}
+void native_moe_combine_multi_hits_added_gated(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
+                                               const float* weights, const float* shared, const float* shared_gate, float* output,
+                                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
+    combine_hits_added<true>(parts, hits, dst, count, weights, shared, shared_gate, output, n_embd, k, n_tok, stream);
+}
+void native_moe_combine_multi_hits_mapped(const float* rows, const float* hits, const int32_t* dst, const int32_t* count,
+                                          const float* weights, const float* shared, const float* shared_gate, float* output,
+                                          int64_t n_embd, int64_t k, int n_tok, const uint32_t* wait_flag, uint32_t wait_value,
+                                          void* stream) {
+    if (shared_gate != nullptr)
+        combine_hits_added<true, true>(rows, hits, dst, count, weights, shared, shared_gate, output, n_embd, k, n_tok, stream,
+                                       wait_flag, wait_value);
+    else
+        combine_hits_added<false, true>(rows, hits, dst, count, weights, shared, nullptr, output, n_embd, k, n_tok, stream,
+                                        wait_flag, wait_value);
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {

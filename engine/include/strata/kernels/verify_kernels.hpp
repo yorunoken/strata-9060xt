@@ -74,6 +74,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+/// Explicit state grid for CUDA/HIP: zero uses the regular grid, a positive count uses persistent blocks.
+bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                       const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream,
+                       int blocks);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
@@ -148,6 +153,14 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
+/// STRATA_RHP_FUSE=1 (CUDA / HIP, n_tok in 1..8): the 256 x 8 top-K on the logits (native_router_topk_logits), the
+/// partial-VRAM hit plan (resident_hits_plan) and the residency-aware doorbell (doorbell_publish_res) in one launch.
+/// The same bodies as those three kernels, so the same ids, weights, plan and published rows.
+bool route_hits_publish_256x8_enabled();
+void route_hits_publish_256x8(const float* logits, int32_t* ids, float* weights, int n_tok, const int32_t* res_layer,
+                              int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                              int32_t* plan, long long capx, const float* x, int64_t nx, float* x_out, int32_t* ids_out,
+                              uint32_t* d_seq, void* stream);
 #endif
 /// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,

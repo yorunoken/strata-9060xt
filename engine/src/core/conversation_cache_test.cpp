@@ -846,6 +846,8 @@ int main() {
         auto taken = tight.take(tight.index_of(m.serial));   // what the caller does then: take it, as before
         check(taken.live.ids.size() == 6 && taken.checkpoints.size() == 2 && tight.size() == 0,
               "the taken donor is whole");
+        check(!tight.make_room(out_bytes, taken.bytes()) && !tight.guard_blocked(),
+              "the held donor still counts against the budget, but no longer blocks an SSD spill");
         ConversationCache one_slot(1 << 20, 1);
         SavedConversation b = image({1, 2, 3, 4, 10, 11});
         b.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10})};

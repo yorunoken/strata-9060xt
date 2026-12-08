@@ -8111,6 +8111,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+        if (const char* v = std::getenv("STRATA_COLD_LOCK"); o.serve && v && std::strcmp(v, "1") == 0) {
+            std::vector<std::pair<void*, uint64_t>> regions;
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                const auto& st = ss.qsa_states[ss.qsa_ord0 + j];
+                if (st.host_cpu_base) regions.emplace_back(st.host_cpu_base, st.host_allocation_bytes);
+            }
+            const auto lock = strata::platform::lock_resident_ranges(regions);
+            std::fprintf(stderr, "strata cold lock: host KV %.0f MiB locked (%s)\n",
+                         (double) lock.locked_bytes / (1ull << 20), lock.note.c_str());
+        }
+#endif
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM\n",
@@ -13398,6 +13410,20 @@ int main(int argc, char** argv) {
             }
         }
 #endif   // SPARK-UMA-DROP
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+        // The profile fill has also populated host pages for slots which stay in VRAM during prefill.
+        // Let Linux reclaim those copies first. Keep the file pages needed by the loan and by misses.
+        if (const char* v = std::getenv("STRATA_COLD_TRIM"); v && std::strcmp(v, "1") == 0 &&
+            srcp == &src && src.gguf_mode() && !multi_gpu && stages.empty() && borrow && lend_first > 0) {
+            const auto start = Clock::now();
+            const uint64_t bytes = src.drop_cached_pages([&](int64_t layer, int64_t expert) {
+                const int32_t slot = xcache.slot_of(layer, expert);
+                return slot < 0 || slot >= lend_first;
+            });
+            std::fprintf(stderr, "strata cold trim: advised %.0f MiB of unborrowed expert pages in %.1f ms\n",
+                         (double) bytes / (1ull << 20), std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        }
+#endif
         rss_probe("the prompt path set up");
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next.
         // THE CHUNK STEPS DOWN INSTEAD OF EXITING.  A split's stage caches are sized after the arena is registered, and
@@ -14407,8 +14433,10 @@ int main(int argc, char** argv) {
         const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && stages.empty() && park_ckpt_bytes > 0;
         if (ckpt_default_on) ckpt_pool_ready_default().store(park_plan.ckpt_ready);
         ckpt_pool.configure(ckpt_pool_env() || slot_ckpt_move_env() || ckpt_default_on, ckpt_pool_cap_env());
+        const char* lazy_park_env = std::getenv("STRATA_COLD_LAZY_PARK");
+        bool defer_park_pools = lazy_park_env && std::strcmp(lazy_park_env, "1") == 0;
         auto segpool_kick = [&] {
-            if (segpool == nullptr || !segpool_filler) return;
+            if (defer_park_pools || segpool == nullptr || !segpool_filler) return;
             const size_t budget = o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0;
             const size_t used = conversations.resident_bytes();
             segpool_allow.store(budget > used ? budget - used : 0);
@@ -14721,6 +14749,7 @@ int main(int argc, char** argv) {
         // request log line: checkpoints taken ready from the pool and allocated fresh.
         size_t ck_from_pool = 0, ck_fresh = 0;
         auto pool_topup = [&] {
+            if (defer_park_pools) return;
             if (strata::core::park_pool_permit(strata::core::progress().busy.load(), 1) == 0) return;
             if (ckpt_pool_ready_env() == 0 || !ckpt_pool.on() || !stages.empty()) return;
             const ConvStateSizes pool_z = conv_state_sizes(g, ss);
@@ -14774,6 +14803,8 @@ int main(int argc, char** argv) {
                              src.ids.size(), (long long) o.conversation_cache_min_tokens, conversations.size());
                 return true;
             }
+            // The first park can allocate on demand. Resume normal idle fills from this park onward.
+            defer_park_pools = false;
             // With a park pool, no pool memory is given back (shrink, eviction) while device work could still be pending: the GPU is
             // idle at a park, so this costs nothing
             if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
@@ -14889,10 +14920,26 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
+            // STRATA_PARK_OVERSIZE_SPILL=1: a snapshot the RAM budget cannot hold goes to the SSD tier (captured as usual, then
+            // written by the background writer) instead of being dropped, so the conversation's next turn reads it back rather
+            // than its whole prompt.  Not when the guarded donor is what blocks it (the caller takes the donor and parks again).
+            static const bool park_oversize_spill = [] {
+                const char* v = std::getenv("STRATA_PARK_OVERSIZE_SPILL");
+                return v != nullptr && v[0] == '1';
+            }();
+            bool to_ssd = false;
             if (!conversations.make_room(estimate, held)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+                to_ssd = park_oversize_spill && n_st == 0 && spill_writer && spill.enabled() && !conversations.guard_blocked() && [&] {
+                    std::lock_guard<std::mutex> lk(spill_cost_mu);
+                    return spill_cost.worth((int64_t) src.ids.size(), (uint64_t) estimate);
+                }();
+                if (!to_ssd) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+                                 estimate >> 20);
+                    return true;
+                }
+                std::fprintf(stderr, "strata serve: conversation cache: snapshot %zu MiB exceeds the RAM budget; it goes to the SSD tier\n",
                              estimate >> 20);
-                return true;
             }
             const auto t0 = Clock::now();
             try {
@@ -15026,9 +15073,10 @@ int main(int argc, char** argv) {
                     return true;
                 }
                 const size_t snapshot_bytes = image.bytes();
-                const bool stored = conversations.put(std::move(image), held);
+                const bool stored = to_ssd ? spill_ready(image, "over the RAM budget") : conversations.put(std::move(image), held);
+                if (to_ssd && stored) spill_writer->push(std::move(image));   // (in RAM until written; the restore takes it back from there)
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
-                             stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
+                             stored ? (to_ssd ? "queued for the SSD tier" : "parked") : "skipped", src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
                 if (segpool != nullptr) {
@@ -16566,6 +16614,14 @@ int main(int argc, char** argv) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
+                // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
+                // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
+                // a STOP the server sent in between was lost and the request ran to max_new.  A BGEN is not cleared
+                // here: in --batch it can be queued while another slot's admission is being stopped
+                if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
+                    st->stop_req.store(false);
+                    g_prompt_stop_req.store(false);
+                }
                 st->lines.push_back(std::move(l));
                 st->cv.notify_one();
             }
@@ -16953,6 +17009,21 @@ int main(int argc, char** argv) {
                 drive.d.failed = false;
             }
         }
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+        if (const char* v = std::getenv("STRATA_COLD_PRIME"); v && std::strcmp(v, "1") == 0 &&
+            srcp == &src && src.gguf_mode() && !multi_gpu && stages.empty() && borrow && lend_first > 0) {
+            const auto start = Clock::now();
+            uint64_t bytes = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                bytes += src.populate_prompt_layer(l, [&](int64_t e) {
+                    const int32_t slot = xcache.slot_of(l, e);
+                    return (slot < 0 || slot >= lend_first) && src.transient(l, e);
+                });
+            }
+            std::fprintf(stderr, "strata cold prime: populated %.0f MiB for the prompt in %.1f ms before ready\n",
+                         (double) bytes / (1ull << 20), std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        }
+#endif
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
@@ -19129,8 +19200,20 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            stop_req.store(false);   // a STOP that arrived between requests is stale
-            g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+            // a STOP that arrived between requests is stale.  A GEN / GENI line had it cleared as it was queued (one
+            // sent after it is for it); a BGEN (admit_slot set) and every other line are cleared here as before, unless
+            // a GEN / GENI already waits behind this line (SAVE, GEN, STOP all read before SAVE is handled): its STOP is
+            // then in the flags.  Checked and cleared under the reader's lock, so a GEN it queues now is seen or comes after
+            {
+                std::lock_guard<std::mutex> lk(in_mu);
+                bool gen_waits = false;
+                for (const std::string& q : in_lines)
+                    if (q.rfind("GEN ", 0) == 0 || q.rfind("GENI ", 0) == 0) { gen_waits = true; break; }
+                if (!gen_waits && (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0))) {
+                    stop_req.store(false);
+                    g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+                }
+            }
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
@@ -20625,8 +20708,18 @@ int main(int argc, char** argv) {
             if (borrow) {
                 const auto t0 = Clock::now();
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
-                if (donor == nullptr ||
-                    strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+                // #7648: the donor can be dropped between the check above and this line - the outgoing conversation's
+                // park drops the copies this request supersedes (drop_superseded), and only one of that park's paths
+                // guards this one (borrow && !keep_branch && park_worth).  That first check already treats a donor that
+                // is not there as a miss ("cannot borrow from a parked conversation (gone)"); this second decision
+                // point now agrees with it - it used to ask the restore of a nullptr donor, which ended the engine.
+                if (donor == nullptr) {
+                    std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
+                                         "(gone); prefilling plainly\n");
+                    borrow = false;
+                    err.clear();
+                } else {
+                if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
@@ -20652,6 +20745,7 @@ int main(int argc, char** argv) {
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
+                }
             }
             if (incoming) {
                 const auto t0 = swapped_parked ? swap_t0 : Clock::now();
@@ -22201,10 +22295,18 @@ int main(int argc, char** argv) {
             // is cheaper to read again than the extra part costs (~0.3 s).
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
+            // STRATA_CACHE_ROOT_SYSTEM=1 (opt-in): the root is the end of the prompt's LEADING system turns.  A template
+            // that opens with a system turn of its own (Qwen4: the reasoning effort and the tools) renders the client's
+            // system prompt as the next turn, so the first boundary left it out of the root and every new chat read it again.
+            static const bool root_system = [] {
+                const char* e = std::getenv("STRATA_CACHE_ROOT_SYSTEM");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
             int64_t root_at = -1;
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
+                        if (root_system && ids[0] == o.turn_token && ids[(size_t) i + 1] == ids[1]) continue;   // another system turn
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }
