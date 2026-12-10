@@ -11,7 +11,18 @@ M=${MODEL_DIR:-$HOME/Documents/Strata/models/qwen4-35b-a3b}
 PACK=${PACK:-$HOME/Documents/Strata/packs/qwen4-35b-a3b-gsq-iq3_xxs}
 TRUNK=${TRUNK:-$M/trunk40-GSQ-IQ3_XXS.gguf}
 VIS=${VIS:-$here/../build-vision/bin/strata-vision}
-PLE=${PLE:-$M/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf}
+if [ -z "${PLE:-}" ]; then
+    for name in Qwen4-35B-A3B-ngram-BF16.gguf ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+                Qwen4-35B-A3B-ngram-Q8_0.gguf ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+                Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf \
+                Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf; do
+        if [ -f "$M/$name" ]; then PLE="$M/$name"; break; fi
+    done
+fi
+if [ ! -f "${PLE:-}" ]; then
+    printf 'Missing PLE n-gram table: %s. See rx9060/README.md or set PLE to the file path.\n' "${PLE:-$M}" >&2
+    exit 1
+fi
 "$PYTHON" -I - "$out" "$EXE" "$M" "$PLE" "$TRUNK" "$PACK" "${PORT:-8099}" "$CTRL" "${VISION:-0}" "$VIS" "${PROFILE:-$here/expert-profile-trace.bin}" "$@" <<'PY'
 import json, sys
 out, exe, m, ple, trunk, pack, port, ctrl, vision, vis, prof, *extra = sys.argv[1:]
