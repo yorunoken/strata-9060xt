@@ -251,7 +251,7 @@ yet seen live (the user's server predates it). Per-phase draft stats would need 
 default); every other down type runs the default kernel too.
 
 Uncommitted (worktree rx9060-iq3s): iq_kernels.cu (IQ2/IQ1 down types), native_mmvq.cu (STRATA_MMVQ_ROWS1_MAX),
-verify.cpp + native_moe.cu + native_moe.hpp (LFUSE on device hits, Codex, report rx9060-lfuse-REPORT.md), rx9060/
+verify.cpp + native_moe.cu + native_moe.hpp (LFUSE on device hits, Codex, report .reports/rx9060-lfuse-REPORT.md), rx9060/
 (untracked: launcher, serve.sh with TRUNK/PACK, batch*.sh, runs, kprof.py). build-q4test: a tests-on build dir for
 native_expert_parity. build-q4opt/strata.m2048 is a frozen ROWS1_MAX-only binary. Worktree strata-rx9060-fused:
 fused-downs kernel diff.
@@ -377,7 +377,7 @@ layer runs the FP16 dequant path ("prompt kernels: every chunk runs 40 of 40 lay
   ~/Documents/Strata/models/qwen4-35b-a3b/mtp-rt-ud-iq3s` (47 s, IQ4_NL experts 453 MB + dense 68 MB) -> `--mtp DIR`.
 
 ## Fused int8 kernels for this GGUF (branch fused-downs; its worktree was trashed 2026-12-06, the uncommitted diff is
-rx9060/fused-downs.patch + fused-downs-parity-REPORT.md; parity.sh / qkl.sh need that worktree rebuilt)
+rx9060/fused-downs.patch + .reports/fused-downs-parity-REPORT.md; parity.sh / qkl.sh need that worktree rebuilt)
 
 Codex (gpt-6.2-astra) added IQ3_S / IQ4_XS / Q4_K downs to native_w11_kernel on gfx12 and the three pairs to
 native_supported (STRATA_PF_FUSED_UD=0 off, STRATA_PF_FUSED_UD_MASK bits 1/2/4 = layers 0-7 / 8-15+32-39 / 16-31).
@@ -488,7 +488,7 @@ sbench.py gained suite `refuse` (three harmless prompts aligned models often dec
   ms/win 18.65). Tokens per ms of window: 0.5 0.104, 0.3 0.110, 0.2 0.111, 0.1 0.107. Pick 0.2-0.3 (0.25 in batch 18).
 - hc read on decode: gr_down_q8_fast ~12 us + gr_up_q8_q32 ~15 us per read (2.36 MB each, 155-195 GB/s), 80 reads a
   window = ~2.1 ms vs ~1.3 floor. Codex is writing a gfx12 variant behind a switch (brief: scratchpad codex-hc-brief.md,
-  report rx9060-hc-REPORT.md); build-q4opt/strata.base is the frozen pre-Codex binary.
+  report .reports/rx9060-hc-REPORT.md); build-q4opt/strata.base is the frozen pre-Codex binary.
 - Prefill (UD a4-p16384, 30k): hyper-connection ops are 24% of the GPU timeline (hc write 7.7%, mix 6.4%, down+silu 4.9,
   up 3.6, inject 1.7), expert FFN 33%, QSA 23%, GDN 15%: hc write/mix are bandwidth passes over the FP32 4 x 2048
   residual, a fusion target.
@@ -511,15 +511,15 @@ sbench.py gained suite `refuse` (three harmless prompts aligned models often dec
   STRATA_HCD_EXACT=1 (bitwise: first-token KL 0 on 24 prompts): hc down+silu 529 -> 319 ms (28k), 1957 -> 1257 (112k);
   fill 2580 / 2615. Adopted. STRATA_PF_HCDOWN=1: refused on this card ("could not run the hyper-connection
   projections"): dead. STRATA_HC_UPMIX=1: falls back silently (gr_upmix is gfx11/CUDA only): Codex is porting it to
-  gfx12 (brief scratchpad codex-upmix-brief.md, report rx9060-upmix-REPORT.md). Expert-phase times swing up to 2x
+  gfx12 (brief scratchpad codex-upmix-brief.md, report .reports/rx9060-upmix-REPORT.md). Expert-phase times swing up to 2x
   between arms (desktop): judge a switch by the phases it touches.
-- Codex's STRATA_GR_V12=1 (decode hc up kernel, fused_gr.cu, report rx9060-hc-REPORT.md): build-q4test/gr_v12_bench on
+- Codex's STRATA_GR_V12=1 (decode hc up kernel, fused_gr.cu, report .reports/rx9060-hc-REPORT.md): build-q4test/gr_v12_bench on
   the card: bitwise equal T=1..5; graph us/read old/new 27.25/27.21, 26.79/26.84, 29.19/28.25, 41.27/31.08 (1.33x),
   43.77/34.81 (1.26x). build-q4opt/strata.v12 = that binary frozen; batch 20 measures it in the engine.
 - Batch 20 (strata.v12, think + decode, V12 on vs off, two pairs): GPU ms a window (gpuwin.py) on 13.12 / 12.96 vs off
   13.00 / 12.80: no engine gain (the microbench's 1.33x is at T=4-5; the decode windows are mostly T=1-3, where old and
   new tie). Dropped. Batch 21 runs STRATA_ROUTE_WIN=1 on this build (V12 off).
-- Codex ported gr_upmix to gfx1200 (report rx9060-upmix-REPORT.md: the gfx11-only arch check was the only blocker; also
+- Codex ported gr_upmix to gfx1200 (report .reports/rx9060-upmix-REPORT.md: the gfx11-only arch check was the only blocker; also
   fixed the HIP host build picking CUDA's 33-token minimum). build-q4opt/strata.upmix = that binary frozen; batch 22:
   hip_gr_upmix_parity --bench, UPMIX_CHECK lines, then x-ref vs x-upmix (both HCD_EXACT=1) and --ple-inflight 1024
   (default 256) on the cold prompt.
@@ -622,7 +622,7 @@ sbench.py gained suite `refuse` (three harmless prompts aligned models often dec
   STRATA_LFUSE=1 was a no-op in batches 2-3. Codex extended it to the device-hits path (verify.cpp: one per-group
   eligibility for pre() and post(); native_moe.cu: combine_k10_vec4_hits<GATED> + native_moe_combine_multi_hits_added_gated,
   sigmoid as sigmoid_scale_rows, product rounded before the add, checked in the gfx1200 disassembly; report
-  rx9060-lfuse-REPORT.md at the worktree root). Uncommitted. Outputs coherent, acceptance unchanged.
+  .reports/rx9060-lfuse-REPORT.md). Uncommitted. Outputs coherent, acceptance unchanged.
 - Batch 8 (frozen ROWS1_MAX binary): STRATA_ADAPT_LAG=2 does not touch the adapt join (1.08-1.14 ms): dropped;
   --mtp-q4 all draft 2.26 -> 1.95 ms, proj 2.13, acceptance 72-73% vs 73-74% (inside the arm-to-arm spread).
 - Batch 9 (desktop busier: Discord/Cider/Steam, desktop VRAM 2.45 -> 2.8 GB mid-run, two VRAM guard trips, host 3.1-4.4 ms):
@@ -761,7 +761,7 @@ Path: ChatGPT desktop (Codex app-server) -> opencodex proxy (127.0.0.1:10100, ~/
   1.90 / 1.78 / 1.75 ms a window, but ms a window 17.19 / 17.33 / 17.31 and 17.42 / 17.19 / 17.18, tokens a window
   1.651-1.697 with no order, t/s 96.1 / 95.7 / 98.0 and 96.4 / 97.1 / 94.7; host 0.46-0.48 at 2048 vs 0.28-0.35. The
   ~0.1 ms draft saving is inside the noise: dead end, the launcher keeps 8192.
-- Batch 48 (strata.cmt = strata.iqd + STRATA_GDN_COMMIT_BLOCKS / STRATA_MTP_NORM256, Codex rx9060-cmt-REPORT.md;
+- Batch 48 (strata.cmt = strata.iqd + STRATA_GDN_COMMIT_BLOCKS / STRATA_MTP_NORM256, Codex .reports/rx9060-cmt-REPORT.md;
   gdn_parity bitwise 112 cases incl. persistent grids 8-3841). Desktop busy (browser, Discord, gpu-screen-recorder): every
   arm had 1.5-7.5 s of driver pauses, ms a window 18.4-18.9 for most arms (batch 47: ~17.2-17.4). Winsum, round 1 / 2:
   base 18.72 / 18.91, COMMIT_BLOCKS=32 21.39 / 18.67, =64 18.48 / 18.36, =64 + NORM256 20.84 / 20.61,
@@ -787,7 +787,7 @@ Path: ChatGPT desktop (Codex app-server) -> opencodex proxy (127.0.0.1:10100, ~/
   image prompt 848 t/s; its first 25.5k prompt 1338 t/s with a 9.8 s pause (9.2 s without it; pictures loaded = ~6 GB
   less free RAM), follow-up 1990 t/s. Pauses dominate a cold first prompt on a busy desktop; idle, vmstat shows no
   migration, so they come with the engine's own reads under memory pressure.
-- Batch 50 (strata.mlp, STRATA_MLP_FUSE 0 / 1 / 3, Codex rx9060-mlp-REPORT.md; verify_fuse_parity --mlp: 452 bitwise
+- Batch 50 (strata.mlp, STRATA_MLP_FUSE 0 / 1 / 3, Codex .reports/rx9060-mlp-REPORT.md; verify_fuse_parity --mlp: 452 bitwise
   cases, 64 graph replays): the fused path never engaged (trace: no mlp_* kernels, 1038 kernels a window): its shared
   expert check requires STRATA_TSUM=0 and TSUM is a gfx12 default. The arms' differences were desktop noise.
 - Batch 51 (TSUM=0 +- MLP_FUSE=3): with TSUM=0 it engages (trace: mlp_router_pair + mlp_down kernels, 883 kernels a
@@ -931,7 +931,7 @@ Path: ChatGPT desktop (Codex app-server) -> opencodex proxy (127.0.0.1:10100, ~/
   0.7-8k tokens 4882 / 4874 ms (6) vs 4833 / 4803 (14): -1.2% of those phases, ~0.2% of a prompt; 16.8k and 30k the
   same. Whole-prompt GPU totals swung 24.8-32.5 s between identical arms (desktop), the GEMM phases by <1%: compare
   phases, not totals, for GEMM changes. The finer table is not kept.
-- Batch 68 (Codex int8 dense prompt GEMMs, build-q4opt/strata.di8, rx9060-di8-REPORT.md; STRATA_PF_DENSE_I8=1 times
+- Batch 68 (Codex int8 dense prompt GEMMs, build-q4opt/strata.di8, .reports/rx9060-di8-REPORT.md; STRATA_PF_DENSE_I8=1 times
   both paths per shape on first use and keeps int8 only if >3% faster). Standalone build-q4opt/hip_dense_i8: parity
   passes for Q4_K / Q5_K / Q6_K / IQ4_XS / Q8_0 at T=67, beta 0 and 1 (a_rel_rms 6.6e-8 to 1.06e-7 vs a scalar double
   reference). --bench against the hipBLASLt table: int8 loses everywhere, 1.7-2.7x slower. T=16384: qkv (8192x2048)
@@ -939,7 +939,7 @@ Path: ChatGPT desktop (Codex app-server) -> opencodex proxy (127.0.0.1:10100, ~/
   1.38. The int8 tile (the expert kernel's 128 x 64 tile on dense rows) reaches ~40 int8 TOPS; the tuned FP16 GEMM ~66
   TFLOPS. Dead end as built: with its own timing check the engine would keep FP16 at every shape, so no server A/B was
   run. Worth revisiting only if the shared int8 tile gets much faster (the w11 task works on that tile).
-- Codex w11 (rx9060-w11-REPORT.md, build-q4opt/strata.w11, STRATA_PF_W11_V2=1, off by default): the fused int8 prompt
+- Codex w11 (.reports/rx9060-w11-REPORT.md, build-q4opt/strata.w11, STRATA_PF_W11_V2=1, off by default): the fused int8 prompt
   experts as a new kernel (native_w11_v2.cu: 64 weight rows x up to 128 tokens a workgroup, a whole 256-value block
   decoded per row, fragment-ordered LDS, up to 8 groups per expert). Its thread traces: the old down ran 3.85 waves a
   SIMD (now 8.97), LDS instructions per WMMA 2.2 -> 1.3. Standalone (16,384 tokens, skewed routing): IQ3_XXS gate/up
@@ -947,7 +947,7 @@ Path: ChatGPT desktop (Codex app-server) -> opencodex proxy (127.0.0.1:10100, ~/
   synthetic outputs identical, UD_PARITY bad_sums 0, a 16k prompt's 248,320 first-token logits byte for byte. Its 16k
   one-shot: routed expert kernels 1,114.7 -> 759.3 ms (-31.9%), whole prefill -4.1%. rocprofv3 counters SQ_INSTS_* read
   zero on ROCm 7.14.1 (thread traces work).
-- Codex topk (rx9060-topk-REPORT.md, build-q4opt/strata.topk = strata.w11's tree + this, STRATA_TOPK_SPLIT_HIP=1, off
+- Codex topk (.reports/rx9060-topk-REPORT.md, build-q4opt/strata.topk = strata.w11's tree + this, STRATA_TOPK_SPLIT_HIP=1, off
   by default): the compute-6.x multi-workgroup QSA top-k ported to gfx1200 decode windows (1-4 queries; 32 workgroups a
   query, 24 for 4; scratch sized before graph capture). Same 2,051 ids in the same order in all 144 captured-graph
   comparisons (738,360 ids; random, tied and all-equal scores, tails). Per call wide -> split, 4 queries: 27k 47.8 ->
@@ -975,9 +975,9 @@ Path: ChatGPT desktop (Codex app-server) -> opencodex proxy (127.0.0.1:10100, ~/
   host locks and the 512 MiB cap are on the do-not-retry list above. The completed individual switches matched
   16k first logits byte for byte and passed deep 3/3. Batch 80 combined ROCm + layer-ahead: off/on/off 37.84/11.76/15.03 s;
   final on arm stopped mid-run, void. Combined deep and the separate cold single-chunk 16k checks were not run.
-  Launcher untouched. [Report and per-arm measurements](../rx9060-cold-REPORT.md).
+  Launcher untouched. [Report and per-arm measurements](../.reports/rx9060-cold-REPORT.md).
 
-- Launcher (2026-12-07 evening): HSA_USERPTR_FOR_PAGED_MEM=0 added per rx9060-cold-REPORT.md (cold 43.6k median
+- Launcher (2026-12-07 evening): HSA_USERPTR_FOR_PAGED_MEM=0 added per .reports/rx9060-cold-REPORT.md (cold 43.6k median
   13.05 -> 12.36 s, driver pauses mostly gone, logits byte-identical). Check l-userptr-vis: ready 8 s, smoke OK,
   newspaper OK, screenshot "Android Studio", decode 108.7 t/s. STRATA_COLD_* switches stay off (inside the noise).
 
@@ -1020,7 +1020,7 @@ Decode speed:
 
 Cold first prompt:
 - Since HSA_USERPTR_FOR_PAGED_MEM=0, 8 real starts with ~43.6k-token pi first prompts took 13.8-17.9 s (2437-3159 t/s)
-  with printed pauses of 0-1.2 s (before: up to 20.8 s). The warm bench median is 11.44 s (rx9060-cold-REPORT.md).
+  with printed pauses of 0-1.2 s (before: up to 20.8 s). The warm bench median is 11.44 s (.reports/rx9060-cold-REPORT.md).
   The rest follows SSD reads: 10.7 GB read -> 11.9 s, 13-16 GB -> 13.8-14.0 s, 23-25 GB -> 16.2-17.9 s. These counts
   include the start's own profile fill (~8 GB; the counter issue in the cold report). The untested lever is
   STRATA_COLD_AHEAD=1 on top of the ROCm setting: batch 80's second on arm was void.
