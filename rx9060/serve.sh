@@ -3,7 +3,28 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(realpath -m "$1"); shift
-set -- --conversation-spill-mib 0 "$@"
+cache_args=(--conversation-spill-mib 0)
+engine_args=()
+while (( $# )); do
+    case "$1" in
+        --chat-cache-dir)
+            if [[ -z ${2:-} || $2 == -* ]]; then
+                echo 'qwen4: --chat-cache-dir requires a directory' >&2
+                exit 2
+            fi
+            mkdir -p -m 700 -- "$2"
+            cache_dir=$(realpath -e -- "$2")
+            if [[ ! -w $cache_dir || ! -x $cache_dir ]]; then
+                printf 'qwen4: cannot write to chat cache directory: %s\n' "$cache_dir" >&2
+                exit 1
+            fi
+            cache_args=(--conversation-spill-dir "$cache_dir" --conversation-spill-persist)
+            export STRATA_PARK_OVERSIZE_SPILL=${STRATA_PARK_OVERSIZE_SPILL:-1}
+            shift 2 ;;
+        *) engine_args+=("$1"); shift ;;
+    esac
+done
+set -- "${cache_args[@]}" "${engine_args[@]}"
 mkdir -p "$out"
 CTRL=${CTRL:-$here/../terminal}
 PYTHON=${PYTHON:-$here/../.venv/bin/python}

@@ -84,4 +84,10 @@ The source build (rx9060.17) served both text and an image through this API on t
 
 Press Ctrl+C in the launcher terminal to stop. Set `PORT=8081` if 8080 is occupied. Use `VISION=0` for text only or `CTX=262144` for a smaller context than the default 524,288 tokens. The launcher finds ISTA’s table in `MODEL_DIR` or its `ngram/` subfolder, preferring BF16 when both formats are present. It also recognizes the standard IQ3_XXS second-shard filename and the previous Unsloth filename. Set `PLE=/path/to/table.gguf` to select a particular file. The launcher uses a systemd user scope to avoid swap when available. `NOSWAP=0` skips that step.
 
-The launcher keeps conversation caches in RAM. After a restart, or when a chat is too large to keep in RAM while you switch chats, the engine reads its prompt again.
+By default, the conversation cache stays in RAM. To reuse a chat after a restart, pass a dedicated directory on the drive where you want Strata to write snapshots. This example uses an HDD mounted at `/mnt/data`.
+
+```sh
+rx9060/run-qwen4-strata.sh --chat-cache-dir /mnt/data/strata-chat-cache
+```
+
+Use the same directory on the next launch. With this option, switching chats and stopping the server can both write snapshots. Omit it on any launch to use RAM only.
