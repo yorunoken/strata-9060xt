@@ -3,6 +3,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(realpath -m "$1"); shift
+set -- --conversation-spill-mib 0 "$@"
 mkdir -p "$out"
 CTRL=${CTRL:-$here/../terminal}
 PYTHON=${PYTHON:-$here/../.venv/bin/python}

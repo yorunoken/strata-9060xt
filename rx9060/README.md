@@ -1,6 +1,6 @@
 # Run Qwen4 on an RX 9060 XT
 
-This launcher pairs the fork's HIP engine with ISTA-DASLab's GSQ-RCO IQ3_XXS weights for Qwen4-35B-A3B. The measured machine had a 16 GB RX 9060 XT (gfx1200), a Ryzen 5 9600X, 32 GB RAM and ROCm 7.14.1 on CachyOS. Allow about 80 GB of disk space with the default BF16 table (about 60 GB with Q8_0) for the downloaded and converted model files, plus room for builds and saved chats.
+This launcher pairs the fork's HIP engine with ISTA-DASLab's GSQ-RCO IQ3_XXS weights for Qwen4-35B-A3B. The measured machine had a 16 GB RX 9060 XT (gfx1200), a Ryzen 5 9600X, 32 GB RAM and ROCm 7.14.1 on CachyOS. Allow about 80 GB of disk space with the default BF16 table (about 60 GB with Q8_0) for the downloaded and converted model files, plus room for builds.
 
 Run these commands from the repository root. You need Bash, a C++ compiler, CMake, Ninja, Python with venv and pip, and ROCm development libraries including HIP, hipBLAS and hipBLASLt. The examples assume ROCm lives in `/opt/rocm`.
 
@@ -84,4 +84,4 @@ The source build (rx9060.17) served both text and an image through this API on t
 
 Press Ctrl+C in the launcher terminal to stop. Set `PORT=8081` if 8080 is occupied. Use `VISION=0` for text only or `CTX=262144` for a smaller context than the default 524,288 tokens. The launcher finds ISTA’s table in `MODEL_DIR` or its `ngram/` subfolder, preferring BF16 when both formats are present. It also recognizes the standard IQ3_XXS second-shard filename and the previous Unsloth filename. Set `PLE=/path/to/table.gguf` to select a particular file. The launcher uses a systemd user scope to avoid swap when available. `NOSWAP=0` skips that step.
 
-The engine can save conversation caches to disk. Changing weights, context, vision settings or the engine revision can invalidate saved caches. For a trial alongside another Strata install, launch with `SPILL_PERSIST= PORT=8081 rx9060/run-qwen4-strata.sh` to use a temporary cache.
+The launcher keeps conversation caches in RAM. After a restart, or when a chat is too large to keep in RAM while you switch chats, the engine reads its prompt again.

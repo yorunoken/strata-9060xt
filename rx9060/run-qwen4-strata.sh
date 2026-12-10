@@ -39,7 +39,6 @@ export STRATA_VERIFY_DEVICE_HITS=${STRATA_VERIFY_DEVICE_HITS:-1} STRATA_MMVQ_ROW
     STRATA_HIPBLASLT_TUNING=${STRATA_HIPBLASLT_TUNING-$here/gfx1200-hipblaslt-100401.txt} \
     STRATA_PF_W11_V2=${STRATA_PF_W11_V2:-1} STRATA_TOPK_SPLIT_HIP=${STRATA_TOPK_SPLIT_HIP:-1}
 export HSA_USERPTR_FOR_PAGED_MEM=${HSA_USERPTR_FOR_PAGED_MEM-0}
-export STRATA_PARK_OVERSIZE_SPILL=${STRATA_PARK_OVERSIZE_SPILL:-1}
 export STRATA_REFILL_AHEAD=${STRATA_REFILL_AHEAD-256}
 export STRATA_PROMPT_AHEAD=${STRATA_PROMPT_AHEAD-256}
 export STRATA_KV_HOST_GROW=${STRATA_KV_HOST_GROW-1}
@@ -48,7 +47,6 @@ export STRATA_ATTN_NC=${STRATA_ATTN_NC:-4}
 export STRATA_WAVE_PAD=${STRATA_WAVE_PAD:-1}
 export REASONING_LOOP_RECOVERY=${REASONING_LOOP_RECOVERY-wrap}
 cc=${CONV_CACHE_MIB-1024}
-sp=${SPILL_PERSIST-1}
 st=${STATE:-$HOME/.local/state/strata-rx9060}
 if [ "${WARM:-0}" = 1 ]; then
     mkdir -p "$st"; rm -f "$st/warm.done"
@@ -67,4 +65,4 @@ fi
 exec "$here/serve.sh" "$st" \
     --kv int8 --max-context "${CTX:-524288}" --kv-resident 32768 --ple-io direct --vram-reserve-mib "$RESERVE" --mmap-experts \
     --prefill 32768 "${DRAFT_ARGS[@]}" --mtp-draft-vocab "${DRAFT_VOCAB:-$here/../terminal/data/draft_vocab_en.bin}" \
-    --pcie-frac 0 --adapt-every 2 --adapt-swaps 48 ${cc:+--conversation-cache-mib "$cc"} ${sp:+--conversation-spill-persist} $LOOKUP_CHAIN "$@"
+    --pcie-frac 0 --adapt-every 2 --adapt-swaps 48 ${cc:+--conversation-cache-mib "$cc"} $LOOKUP_CHAIN "$@"
