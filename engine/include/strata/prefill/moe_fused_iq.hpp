@@ -29,6 +29,11 @@ struct NativeGeom {
 /// enabled() (STRATA_PF_FUSED=1 on sm_80+), and the kernels cover this gate/up and down pair on this device.
 bool native_supported(int gu_type, int d_type);
 
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+/// STRATA_PF_FUSED_IQD=1 and a q4_lite pair with a gfx12 down kernel. native_supported also checks the device.
+bool iq_down_pair_requested(int gu_type, int d_type);
+#endif
+
 /// AMD-Q: true when the gfx12 build also takes the IQ2_S and IQ4_XS gate/up layers on the fused kernels (Linux; OPT-IN: STRATA_PF_FUSED_IQ2S=1; STRATA_PF_FUSED=0 turns all fused kernels off).
 /// prefill.cpp picks the CPU share's limit from it (share_rules::gfx12_share_limit).
 bool gfx12_iq2s_default();

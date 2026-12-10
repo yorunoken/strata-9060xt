@@ -94,6 +94,8 @@
   "drawer.short": "הגדרות",
   "drawer.showThinking": "הצגת החשיבה",
   "drawer.showThinkingNote": "פתוח בזמן שהיא נכתבת",
+  "drawer.system": "הנחיית מערכת",
+  "drawer.systemNote": "ריק = ללא",
   "drawer.temperature": "טמפרטורה",
   "drawer.temperatureNote": "0 = תמיד המילה הסבירה ביותר (מדויק, ניתן לשחזור)",
   "drawer.thinkHigh": "יסודי (ברירת מחדל)",

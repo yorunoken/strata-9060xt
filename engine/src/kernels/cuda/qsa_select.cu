@@ -1715,6 +1715,9 @@ __global__ void __launch_bounds__(DX_T) block_scores_dx_kernel(const float* __re
     }
 }
 
+#endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
+
+#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
 // ---- the decode top-k over several CTAs per query without clusters (any CUDA card; on sm_6x by default under
 // STRATA_SELECT_LONG).  A decode
 // window's 1-5 queries otherwise run one 1,024-thread CTA each (block_topk_wide_kernel past ~135K cells) on one SM
@@ -1737,7 +1740,11 @@ constexpr int MT_T = 256;                   // threads per CTA
 constexpr int MT_W = MT_T / 32;             // warps per CTA
 constexpr int MT_U = 4;                     // rows of loads in flight per warp
 constexpr int MT_NMAX = 32;                 // CTAs per query, at most
+#if defined(__HIPCC__)
+constexpr int MT_MAXQ = 4;                  // gfx1200 verify windows
+#else
 constexpr int MT_MAXQ = 16;                 // more queries per call fill the GPU with one CTA each already
+#endif
 // scratch per query (int32): pass 0's rows [MT_NMAX][256], passes 1-3 [3][256], state [5][2], counts [MT_NMAX][MT_W][2]
 constexpr int MT_ACC = MT_NMAX * 256, MT_STATE = MT_ACC + 3 * 256, MT_CNT = MT_STATE + 16;
 constexpr int MT_Q_INTS = MT_CNT + 2 * MT_NMAX * MT_W + 64;
@@ -1991,7 +1998,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
       }
     }
 }
-#endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
+#endif  // __HIPCC__ || STRATA_EXPERIMENTAL_SM60
 }  // namespace
 
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
@@ -3195,13 +3202,21 @@ static int topk_multi_mode() {
     return mode;
 }
 
+#endif
+
+#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
 static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                                  int32_t* ids, void* stream, int32_t* scratch) {
+#if defined(__HIPCC__)
+    // Up to three groups per CU on gfx1200. Each takes its share of the live blocks on replay.
+    const int n = nq == 4 ? 24 : MT_NMAX;
+#else
     // CTAs per query from the capacity (the grid is fixed in a captured graph; each CTA's share follows n_bid): one per
     // 2,048 blocks, at most MT_NMAX. STRATA_TOPK_MULTI_N: a fixed count (tests)
     static const int n_env = [] { const char* v = std::getenv("STRATA_TOPK_MULTI_N"); return v ? std::atoi(v) : 0; }();
     int64_t n = n_env > 0 ? n_env : (max_blocks + 2047) / 2048;
     n = n < 1 ? 1 : n > MT_NMAX ? MT_NMAX : n;
+#endif
     const dim3 grid((unsigned) n, (unsigned) nq);
     const cudaStream_t st = (cudaStream_t) stream;
     block_topk_multi_hist_kernel<0><<<grid, MT_T, 0, st>>>(scores, steps, max_blocks, scratch);
@@ -3216,8 +3231,21 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
 }
 #endif
 
-// ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells.  Outside the SM60 build (and on HIP)
-// these are the plain calls; the scratch is never asked for.
+#if defined(__HIPCC__)
+// Called while sizing the verify arena, before capture. A null scratch keeps the ordinary dispatch.
+int64_t qsa_topk_split_hip_scratch_ints(int64_t nq, int64_t max_blocks) {
+    const char* v = std::getenv("STRATA_TOPK_SPLIT_HIP");
+    if (!v || std::strcmp(v, "1") != 0 || std::getenv("STRATA_TOPK_OLD") || nq <= 0 ||
+        max_blocks <= (int64_t) TK_T * TK_PER) return 0;
+    int dev;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
+        !gfx_arch_is(prop.gcnArchName, "gfx1200") || prop.warpSize != 32) return 0;
+    return (nq < MT_MAXQ ? nq : MT_MAXQ) * (int64_t) MT_Q_INTS;
+}
+#endif
+
+// STRATA_SELECT_LONG sizes its CUDA scratch here. HIP sizes its own opt-in scratch above.
 int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     return (nq < MT_MAXQ ? nq : MT_MAXQ) * (int64_t) MT_Q_INTS;
@@ -3238,6 +3266,12 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
         if ((mode == 1 || (mode == 2 && max_blocks > (int64_t) TK_T * TK_PER)) &&
             qsa_block_topk_multi(scores, steps, nq, max_blocks, cap, ids, stream, multi_scratch))
             return;
+    }
+#elif defined(__HIPCC__)
+    if (multi_scratch && nq > 0 && nq <= MT_MAXQ && active_blocks <= 0 && max_blocks > (int64_t) TK_T * TK_PER &&
+        s.idx_block == R && cap >= qsa_selection_width(kTopkMaxCells, s)) {
+        qsa_block_topk_multi(scores, steps, nq, max_blocks, cap, ids, stream, multi_scratch);
+        return;
     }
 #else
     (void) multi_scratch;

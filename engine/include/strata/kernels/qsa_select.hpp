@@ -94,8 +94,8 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
 
-/// The long-context decode select (the verifier's STRATA_SELECT_LONG=1 windows; CUDA builds with
-/// STRATA_EXPERIMENTAL_SM60, elsewhere the plain calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with
+/// The long-context decode select. On HIP, qsa_block_topk_long uses the scratch from qsa_topk_split_hip_scratch_ints
+/// for uncounted windows of up to four queries. On CUDA with STRATA_EXPERIMENTAL_SM60, a STRATA_SELECT_LONG call with
 /// `multi_scratch` (qsa_topk_multi_scratch_ints(nq) device ints, one call at a time per scratch, no initial value), no
 /// active count and <= 16 queries runs several CTAs per query (block_topk_multi_*: STRATA_TOPK_MULTI=0 off, =1 on any
 /// card, default compute capability 6.x past the register kernel's reach); otherwise it is qsa_block_topk.
@@ -106,9 +106,14 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch);
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
-/// Device ints a qsa_block_topk_long call of `nq` queries may use as multi_scratch (0 on a build without the multi-CTA
-/// path: pass null).
+/// Device ints for CUDA STRATA_SELECT_LONG. Returns zero on other builds.
 int64_t qsa_topk_multi_scratch_ints(int64_t nq);
+
+#if defined(STRATA_USE_HIP)
+/// Caller-owned device ints for qsa_block_topk_long on gfx1200, sized for up to four queries. Zero unless
+/// STRATA_TOPK_SPLIT_HIP=1 and the uncounted dispatch would be wide. Query before capture, one scratch per stream in use.
+int64_t qsa_topk_split_hip_scratch_ints(int64_t nq, int64_t max_blocks);
+#endif
 
 /// STRATA_SELECT_TWO_PASS=1 (the prompt path, CUDA sm_80+; the bound and the rule: qsa_two_pass.hpp).  A scores row
 /// that qsa_block_topk turns into exactly the ids of qsa_block_scores_tc's row: every block is scored once in

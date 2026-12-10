@@ -83,6 +83,8 @@
   "drawer.short": "Настройки",
   "drawer.showThinking": "Показывать рассуждение",
   "drawer.showThinkingNote": "раскрыто, пока идёт ответ",
+  "drawer.system": "Системный промпт",
+  "drawer.systemNote": "пусто = нет",
   "drawer.temperature": "Температура",
   "drawer.temperatureNote": "0 = всегда самое вероятное слово (точно, повторяемо)",
   "drawer.thinkHigh": "тщательно (по умолчанию)",

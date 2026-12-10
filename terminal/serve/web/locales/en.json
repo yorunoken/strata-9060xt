@@ -92,6 +92,8 @@
   "drawer.short": "Settings",
   "drawer.showThinking": "Show thinking",
   "drawer.showThinkingNote": "expanded while it streams",
+  "drawer.system": "System prompt",
+  "drawer.systemNote": "empty = none",
   "drawer.temperature": "Temperature",
   "drawer.temperatureNote": "0 = always the most likely word (exact, repeatable)",
   "drawer.thinkHigh": "thorough (default)",

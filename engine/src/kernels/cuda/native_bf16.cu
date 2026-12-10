@@ -5,6 +5,10 @@
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/wave_pad.hpp"
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+#include "strata/kernels/mlp_fuse.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -59,9 +63,12 @@ __device__ __forceinline__ void mmvf_chk_note(float a, float b, int blk, int t, 
     }
 }
 
-template <int BLOCK_SIZE>
+template <int BLOCK_SIZE, bool PAD = false>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in, int fast) {
+    if constexpr (PAD) {
+        if (blockIdx.x + 1 == gridDim.x) return;
+    }
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
@@ -127,9 +134,13 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
 // the same kernel for up to 8 activation rows - the weight row is read ONCE and every
 // token keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same warp
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
-template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
+// PAD (STRATA_WAVE_PAD=1, wave_pad.hpp): launched with one block more than the rows; that last block returns first thing.
+template <int BLOCK_SIZE, int NT, bool EXACT_T = true, bool PAD = false>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* y_, int64_t ldy, int n_in, int n_tok, int fast) {
+    if constexpr (PAD) {
+        if (blockIdx.x + 1 == gridDim.x) return;
+    }
     const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     float* STRATA_PDL_RESTRICT y = y_;
     const int t = threadIdx.x;
@@ -376,6 +387,11 @@ void mmvf_chk_report() {
     std::fprintf(stderr, "strata mmvf check: %llu accumulators compared, %llu differ; first: block %llu thread %llu n_in %llu fast %08llx plain %08llx\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
 }
 // BW-DENSE STRATA_SMALL_UNR bit 0: see bf16_f32_mmvf_multi_kernel (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
+// STRATA_WAVE_PAD=1 (wave_pad.hpp): a grid of exactly 1,024 or 2,048 waves gets one idle block more.
+// gfx1200, stories at 27k (batch 109, 2026-12-10): the 128-row BF16 projection, 10 a window, 13.6 -> 3.3 us (T = 3).
+// Batch 114 adds the other window sizes and the one-token kernel (the drafter's 256-row projection).
+bool mmvf_pad(long long n_out, int block) { return wave_pad() && (n_out * (block / 32) == 1024 || n_out * (block / 32) == 2048); }
+
 int mmvf_fast_bit() {
     static int per_dev[64];   // 0 unknown, else bit + 1
     const char* e = std::getenv("STRATA_SMALL_UNR");
@@ -425,116 +441,9 @@ int mmvf_block_size(int64_t n_in) {
 #ifdef STRATA_Q4_OPT
 // ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the shared expert's gate row (w_aux -> y_aux) rides in the router GEMV launch of a 1..4 row window, one extra CTA
 // (STRATA_LFUSE; before, only the rows kernels took it, opt-in STRATA_MMVF_ROWS).  Each CTA is the plain / multi kernel's: bitwise the separate launches.
-template <int BLOCK_SIZE>
-__global__ void bf16_f32_mmvf_aux1_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
-                                          float* __restrict__ y, const uint16_t* __restrict__ w_aux,
-                                          float* __restrict__ y_aux, int n_in, int n_out, int fast) {
-    const int t = threadIdx.x;
-    const bool is_aux = (int) blockIdx.x >= n_out;
-    const uint16_t* row = is_aux ? w_aux : (w + (size_t) blockIdx.x * n_in);
-    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
-    const float2* inputs2 = reinterpret_cast<const float2*>(x);
-    __shared__ float partials[32];
-    if (t < 32) partials[t] = 0.0f;
-    __syncthreads();
-    float acc = 0.0f;
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
-        uint32_t wv[4];
-        float2 xv[4];
-#pragma unroll
-        for (int qq = 0; qq < 4; ++qq) { wv[qq] = weights2[t + qq * BLOCK_SIZE]; xv[qq] = inputs2[t + qq * BLOCK_SIZE]; }
-#pragma unroll
-        for (int qq = 0; qq < 4; ++qq) {
-            acc = __fmaf_rn(f32_from_bf16((uint16_t) wv[qq]), xv[qq].x, acc);
-            acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv[qq] >> 16)), xv[qq].y, acc);
-        }
-    } else
-    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
-        const uint32_t weight = weights2[pair];
-        const float2 input = inputs2[pair];
-        acc = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc);
-        acc = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc);
-    }
-    acc = mmvf_warp_sum(acc);
-    if constexpr (BLOCK_SIZE > 32) {
-        if ((t & 31) == 0) partials[t / 32] = acc;
-        __syncthreads();
-        if (t < 32) acc = mmvf_warp_sum(partials[t]);
-    }
-    if (t == 0) {
-        if (is_aux) y_aux[0] = acc;
-        else y[blockIdx.x] = acc;
-    }
-}
-
-template <int BLOCK_SIZE, int NT>
-__global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
-                                                   float* __restrict__ y, int64_t ldy, const uint16_t* __restrict__ w_aux,
-                                                   float* __restrict__ y_aux, int64_t ldy_aux, int n_in, int n_out, int fast) {
-    const int t = threadIdx.x;
-    const bool is_aux = (int) blockIdx.x >= n_out;
-    const uint16_t* row = is_aux ? w_aux : (w + (size_t) blockIdx.x * n_in);
-    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
-    __shared__ float partials[NT][32];
-    if (t < 32) {
-#pragma unroll
-        for (int k = 0; k < NT; ++k) partials[k][t] = 0.0f;
-    }
-    __syncthreads();
-    float acc[NT];
-#pragma unroll
-    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
-        float2 xin[NT][4];
-#pragma unroll
-        for (int qq = 0; qq < 4; ++qq)
-#pragma unroll
-            for (int k = 0; k < NT; ++k)
-                xin[k][qq] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * BLOCK_SIZE));
-#pragma unroll
-        for (int qq = 0; qq < 4; ++qq) {
-            const uint32_t weight = __ldg(weights2 + t + qq * BLOCK_SIZE);
-            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
-#pragma unroll
-            for (int k = 0; k < NT; ++k) {
-                acc[k] = __fmaf_rn(w0, xin[k][qq].x, acc[k]);
-                acc[k] = __fmaf_rn(w1, xin[k][qq].y, acc[k]);
-            }
-        }
-    } else {
-        for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
-            const uint32_t weight = __ldg(weights2 + pair);
-            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
-#pragma unroll
-            for (int k = 0; k < NT; ++k) {
-                const float2 input = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
-                acc[k] = __fmaf_rn(w0, input.x, acc[k]);
-                acc[k] = __fmaf_rn(w1, input.y, acc[k]);
-            }
-        }
-    }
-#pragma unroll
-    for (int k = 0; k < NT; ++k) {
-        acc[k] = mmvf_warp_sum(acc[k]);
-        if constexpr (BLOCK_SIZE > 32) {
-            if ((t & 31) == 0) partials[k][t / 32] = acc[k];
-        }
-    }
-    if constexpr (BLOCK_SIZE > 32) {
-        __syncthreads();
-        if (t < 32) {
-#pragma unroll
-            for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(partials[k][t]);
-        }
-    }
-    if (t == 0) {
-#pragma unroll
-        for (int k = 0; k < NT; ++k) {
-            if (is_aux) y_aux[(size_t) k * ldy_aux] = acc[k];
-            else y[(size_t) k * ldy + blockIdx.x] = acc[k];
-        }
-    }
-}
+#define STRATA_MLP_ROUTER_ENTRY(name) __global__ void name##_kernel
+#include "bf16_aux_block.cuh"
+#undef STRATA_MLP_ROUTER_ENTRY
 #endif   // STRATA_Q4_OPT
 
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
@@ -640,22 +549,26 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 #else
 #define STRATA_MMVF_WIDE(N)
 #endif
+#define STRATA_MMVF_L(N, T, EX) \
+    if (mmvf_pad(n_out, N)) launch_pdl(bf16_f32_mmvf_multi_kernel<N, T, EX, true>, dim3((unsigned) n_out + 1), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); \
+    else launch_pdl(bf16_f32_mmvf_multi_kernel<N, T, EX>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast())
 #define STRATA_MMVF_M(N) case N: \
     switch (n_tok) { \
         STRATA_MMVF_WIDE(N) \
-        case 1: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 1, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        case 2: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 2, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        case 3: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 3, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
+        case 1: STRATA_MMVF_L(N, 1, true); break; \
+        case 2: STRATA_MMVF_L(N, 2, true); break; \
+        case 3: STRATA_MMVF_L(N, 3, true); break; \
+        case 4: STRATA_MMVF_L(N, 4, true); break; \
+        case 5: STRATA_MMVF_L(N, 5, true); break; \
+        case 6: STRATA_MMVF_L(N, 6, true); break; \
+        default: STRATA_MMVF_L(N, 8, false); break; \
     } break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_M(32); STRATA_MMVF_M(64); STRATA_MMVF_M(96); STRATA_MMVF_M(128);
         STRATA_MMVF_M(160); STRATA_MMVF_M(192); STRATA_MMVF_M(224); STRATA_MMVF_M(256);
     }
 #undef STRATA_MMVF_M
+#undef STRATA_MMVF_L
 #undef STRATA_MMVF_WIDE
 #ifdef STRATA_MMVF_W
 #undef STRATA_MMVF_W
@@ -677,7 +590,8 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
 #define STRATA_MMVF_CASE(N) case N: \
-    bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
+    if (mmvf_pad(n_out, N)) bf16_f32_mmvf_kernel<N, true><<<(unsigned) n_out + 1, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); \
+    else bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_CASE(32);
         STRATA_MMVF_CASE(64);
@@ -707,5 +621,10 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
                                        stream);
     }
 }
+
+
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+int mlp_mmvf_fast() { return mmvf_fast(); }
+#endif
 
 }  // namespace strata::kernels

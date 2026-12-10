@@ -207,6 +207,8 @@ void launch_sigmoid_scale_rows(float* out, const float* g, int n_embd, int n_tok
     }
 }
 
+}  // namespace
+
 bool fused_swiglu_q81_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_FUSED_SWIGLU_Q81");
@@ -214,7 +216,6 @@ bool fused_swiglu_q81_enabled() {
     }();
     return on;
 }
-}  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,

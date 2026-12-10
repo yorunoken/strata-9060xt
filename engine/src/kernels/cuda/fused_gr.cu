@@ -9,6 +9,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/wave_pad.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -666,8 +667,12 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
 // q8_1 group of `mixed` and writes its image itself.  STRATA_QFUSE's version (16 columns a block) needs a counter, two fences and a last block
 // to finish the group; this one needs none.  Every row's math is gr_up_multi_kernel's.  Needs q8_mixed set for every token.
 constexpr int Q32_COLS = 32, Q32_THREADS = 512, Q32_WARPS = Q32_THREADS / 32, Q32_BLOCKS = N / Q32_COLS;
-template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
+// PAD (STRATA_WAVE_PAD=1): one block more than Q32_BLOCKS (64 x 16 = 1,024 waves), which returns at once.
+template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false, bool PAD = false>
 __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32_kernel(GrMulti m) {
+    if constexpr (PAD) {
+        if (blockIdx.x >= Q32_BLOCKS) return;
+    }
     __shared__ __align__(16) float lo[MAX_T][LR];
     __shared__ float g[MAX_T][HC][Q32_COLS];
     __shared__ float mixed_s[MAX_T][Q32_COLS];
@@ -736,6 +741,12 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32_kernel(GrMulti m) {
         y->qs[lane] = q;
         if (lane == 0) y->ds = q8_1_ds(d, sum);
     }
+}
+
+template <int MAX_T, bool EXACT_T>
+void launch_up_q32(const GrMulti& m, cudaStream_t st) {
+    if (wave_pad()) gr_up_q32_kernel<MAX_T, EXACT_T, true><<<Q32_BLOCKS + 1, Q32_THREADS, 0, st>>>(m);
+    else gr_up_q32_kernel<MAX_T, EXACT_T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m);
 }
 
 
@@ -1888,13 +1899,13 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
 #if !STRATA_GR_FAST_BUILD
     if (!q8w && m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {
         switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
-            case 1: gr_up_q32_kernel<1, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            case 2: gr_up_q32_kernel<2, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            case 3: gr_up_q32_kernel<3, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            case 4: gr_up_q32_kernel<4, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            case 5: gr_up_q32_kernel<5, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            case 6: gr_up_q32_kernel<6, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
-            default: gr_up_q32_kernel<kFusedGrMaxT, false><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
+            case 1: launch_up_q32<1, true>(m, st); break;
+            case 2: launch_up_q32<2, true>(m, st); break;
+            case 3: launch_up_q32<3, true>(m, st); break;
+            case 4: launch_up_q32<4, true>(m, st); break;
+            case 5: launch_up_q32<5, true>(m, st); break;
+            case 6: launch_up_q32<6, true>(m, st); break;
+            default: launch_up_q32<kFusedGrMaxT, false>(m, st); break;
         }
         return;
     }
@@ -2398,9 +2409,14 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
 
 // STRATA_HC_Q8 on HIP gfx12: gr_up_q8_kernel with 32 columns / 512 threads a block, so a block owns a whole q8_1 group
 // (STRATA_QFUSE_HC: no counter, no fence; the same arithmetic per value as gr_up_q8_kernel)
-template <int T, int G = 1>
+// PAD (STRATA_WAVE_PAD=1, wave_pad.hpp): launched with one block more than Q32_BLOCKS, which returns at once.  Here it
+// gains little (15.18 -> 15.04 us at T 1-4 in gr_hc13_bench): the up's time is its own chain, not the read.
+template <int T, int G = 1, bool PAD = false>
 __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, const float* __restrict__ part,
                                                            const float* __restrict__ ssg) {
+    if constexpr (PAD) {
+        if (blockIdx.x >= Q32_BLOCKS) return;
+    }
     __shared__ __align__(16) float lo[T][LR];
     __shared__ float rsS[T][HC];
     __shared__ float g[T][HC][Q32_COLS];
@@ -2533,6 +2549,186 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
 }
 
 
+
+#if defined(__HIPCC__) && !STRATA_GR_FAST_BUILD
+// Each wave reads eight up rows. Issue their packed weights before folding lo, and
+// give each token a full wave of adjacent columns for R, the mix and its Q8_1 image.
+// PAD (STRATA_WAVE_PAD=1): one idle block more, as gr_up_q8_q32_kernel's.
+// EARLY (STRATA_GR_V13=1): every load that waits on nothing is issued at the start, the down's sums of squares and
+// partials first (in L2: the down wrote them just before), then the weights, then the epilogue's R / w_norm / bo_prev
+// (held raw: using them before the dots would wait for the weights too, as loads return in order). The plain order
+// waited three memory latencies in a row (the sums of squares behind the weights, the partials after the first barrier,
+// R and w_norm after the third); now the rs / lo phases run while the weights arrive. The dots' T warp sums are one
+// transposed butterfly (s26ts::tsum, as the down's): the same pairs added, 6 cross-lane moves a row instead of 15 at
+// T 3. Each value is computed by the same expression in the same order (the partials' inner sums as soon as they
+// land), so the outputs are bitwise V12's (gr_v12_check runs it too).
+template <int T, bool PAD = false, bool EARLY = false>
+__global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_v12_kernel(GrMulti m, const float* __restrict__ part,
+                                                                   const float* __restrict__ ssg) {
+    if constexpr (PAD) {
+        if (blockIdx.x >= Q32_BLOCKS) return;
+    }
+    constexpr int rows = HC * Q32_COLS / Q32_WARPS;
+    constexpr int NI = (T * PR + Q32_THREADS - 1) / Q32_THREADS;   // lo / inject items a thread
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float rs[T][HC], gate[T][HC][Q32_COLS];
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31, d0 = blockIdx.x * Q32_COLS;
+    auto item_on = [&](int i) {
+        const int k = i / PR, r = i - k * PR;
+        return i < T * PR && !(r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr));
+    };
+    float ssv[Q8_CPS] = {}, pp[NI][HC] = {};
+    if constexpr (EARLY) {
+        if (t < T * HC) {
+            const int k = t / HC, c = t - k * HC;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) ssv[j] = ssg[k * Q8_NKC + c * Q8_CPS + j];
+        }
+#pragma unroll
+        for (int n = 0; n < NI; ++n) {
+            const int i = t + n * Q32_THREADS, k = i / PR, r = i - k * PR;
+            if (!item_on(i)) continue;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                float p = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+                pp[n][c] = p;
+            }
+        }
+    }
+    uint32_t codes[rows][Q8_UPS], scales[rows][Q8_UPS];
+#pragma unroll
+    for (int j = 0; j < rows; ++j) {
+        const int r = warp + j * Q32_WARPS, i = (r / Q32_COLS) * N + d0 + r % Q32_COLS;
+        const uint8_t* row = m.a[0].q8_up + (size_t) i * (LR / 32) * Q8B;
+#pragma unroll
+        for (int s = 0; s < Q8_UPS; ++s) {
+            const uint8_t* blk = row + (4 * s + lane / 8) * Q8B;
+            scales[j][s] = q8_ld16(blk);
+            codes[j][s] = q8_ld16(blk + 2 + 4 * (lane & 7)) | q8_ld16(blk + 4 + 4 * (lane & 7)) << 16;
+        }
+    }
+    // the epilogue's R, w_norm and bo_prev (EARLY: loaded here, used after the dots)
+    float rvr[HC] = {}, wnr[HC] = {}, bor = 0.0f;
+    auto epi_load = [&]() {
+        const auto& a = m.a[warp];
+        const int d = d0 + lane;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) { rvr[c] = a.R[c * N + d]; wnr[c] = a.w_norm[c * N + d]; }
+        if (a.apply) bor = a.bo_prev[d];
+    };
+    if constexpr (EARLY) {
+        if (warp < T) epi_load();
+    }
+    if (t < T * HC) {
+        const int k = t / HC, c = t - k * HC;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q8_CPS; ++j) ss += EARLY ? ssv[j] : ssg[k * Q8_NKC + c * Q8_CPS + j];
+        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+        rs[k][c] = r;
+        if (blockIdx.x == 0) m.a[k].rs[c] = r;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int n = 0; n < NI; ++n) {
+        const int i = t + n * Q32_THREADS, k = i / PR, r = i - k * PR;
+        if (!item_on(i)) continue;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+            if constexpr (EARLY) {
+                p = pp[n][c];
+            } else {
+#pragma unroll
+                for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+            }
+            sum = fmaf(rs[k][c], p, sum);
+        }
+        if (r < LR) {
+            const float x = sum / (float) HC;
+            lo[k][r] = x / (1.0f + __expf(-x));
+        } else {
+            m.a[k].inject_out[r - LR] = sum;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < rows; ++j) {
+        const int r = warp + j * Q32_WARPS;
+        float acc[T] = {};
+#pragma unroll
+        for (int s = 0; s < Q8_UPS; ++s) {
+            const float4 w = q8_four(codes[j][s], q8_half(scales[j][s]));
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float4 x = *reinterpret_cast<const float4*>(&lo[k][4 * lane + 128 * s]);
+                acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
+                acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+            }
+        }
+        if constexpr (EARLY) {
+            constexpr int P = s26ts::pow2_ceil(T);
+            float v[P];
+#pragma unroll
+            for (int k = 0; k < P; ++k) v[k] = k < T ? acc[k] : 0.0f;
+            const float sum = s26ts::tsum<P>(v, lane);
+            const int tk = s26ts::tsum_token<P>(lane);
+            if (tk < T && lane == s26ts::tsum_lane<P>(tk)) gate[tk][r / Q32_COLS][r % Q32_COLS] = sum;
+        } else {
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float v = s26ts::tplain<16>(acc[k]);   // same XOR partners and same result lane as the Q32 read
+                if (lane == k) gate[k][r / Q32_COLS][r % Q32_COLS] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (warp >= T) return;
+    const auto& a = m.a[warp];
+    const int d = d0 + lane;
+    if constexpr (!EARLY) epi_load();
+    float sum = 0.0f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+#pragma clang fp contract(off)
+        const int i = c * N + d;
+        float rv = rvr[c];
+        if (a.apply) {
+            rv = fmaf(bor, 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
+            a.R_out[i] = rv;
+        }
+        const float x = rv * wnr[c] * rs[warp][c];
+        // Q32 round-trips each gated value through LDS before adding the streams.
+        const float gated = x * sigmoidf_(gate[warp][c][lane]);
+        sum += gated;
+    }
+    const float xi = sum / (float) HC;
+    a.mixed[d] = xi;
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float scale = q8_1_finite(q81_div(amax, 127.0f));
+    const float total = s26ts::tplain<16>(xi);
+    GrQ81* y = reinterpret_cast<GrQ81*>(a.q8_mixed) + blockIdx.x;
+    y->qs[lane] = q8_1_quant(xi, scale, amax);
+    if (lane == 0) y->ds = q8_1_ds(scale, total);
+}
+
+constexpr bool v12_shape = N == 2048 && HC == 4 && LR == 256;
+std::atomic<bool> v12_ok[64]{};
+// STRATA_GR_V13=1: V12 with its early loads (EARLY above); it implies STRATA_GR_V12=1
+bool v13_requested() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_GR_V13"); return e && std::strcmp(e, "1") == 0; }();
+    return v12_shape && on;
+}
+bool v12_requested() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_GR_V12"); return e && std::strcmp(e, "1") == 0; }();
+    return v12_shape && (on || v13_requested());
+}
+#endif
 
 // S26 STRATA_TSUM=1: gr_down_q8_kernel / gr_up_q8_kernel with each row's T per-token warp sums (and the sums of
 // squares) as one transposed butterfly (s26_tsum.cuh): bitwise the same values (S26 ws4 harness, every output equal,
@@ -4034,7 +4230,25 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 #if !STRATA_GR_FAST_BUILD
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
         static const int upg = [] { const char* v = std::getenv("STRATA_GR_Q32_G"); const int g = v ? std::atoi(v) : 1; return g == 2 || g == 4 || g == 8 ? g : 1; }();
-        if (upg == 2) gr_up_q8_q32_kernel<T, 2><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+#if defined(__HIPCC__)
+        if constexpr (v12_shape && T <= 5) {
+            int dev;
+            if (upg == 2 && v12_requested() && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && v12_ok[dev].load()) {
+                const bool pad = wave_pad();
+                if (v13_requested()) {
+                    if (pad) gr_up_q8_v12_kernel<T, true, true><<<Q32_BLOCKS + 1, Q32_THREADS, 0, st>>>(m, part, ssg);
+                    else gr_up_q8_v12_kernel<T, false, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+                } else if (pad) {
+                    gr_up_q8_v12_kernel<T, true><<<Q32_BLOCKS + 1, Q32_THREADS, 0, st>>>(m, part, ssg);
+                } else {
+                    gr_up_q8_v12_kernel<T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+                }
+                return;
+            }
+        }
+#endif
+        if (upg == 2 && wave_pad()) gr_up_q8_q32_kernel<T, 2, true><<<Q32_BLOCKS + 1, Q32_THREADS, 0, st>>>(m, part, ssg);
+        else if (upg == 2) gr_up_q8_q32_kernel<T, 2><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 4) gr_up_q8_q32_kernel<T, 4><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 8) gr_up_q8_q32_kernel<T, 8><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else gr_up_q8_q32_kernel<T, 1><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
@@ -4741,6 +4955,90 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
 
 namespace {
 
+#if defined(__HIPCC__) && !STRATA_GR_FAST_BUILD
+template <int T>
+void check_v12_up(bool candidate, GrMulti m, float* part, float* ss, cudaStream_t st) {
+    if (candidate && v13_requested()) gr_up_q8_v12_kernel<T, false, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ss);
+    else if (candidate) gr_up_q8_v12_kernel<T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ss);
+    else gr_up_q8_q32_kernel<T, 2><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ss);
+}
+
+// Supply the same down partials to both up kernels. Check all written bytes, including the in-place R and Q8_1.
+bool gr_v12_check() {
+    constexpr int TM = 5, Q = N / 32 * sizeof(GrQ81) / sizeof(float);
+    constexpr size_t weights = (size_t) D * LR / 32 * Q8B;
+    constexpr size_t output = TM * (D + HC + HC + N + Q);
+    constexpr size_t inputs = D + TM * (N + HC + Q8_NKC * (PR + 1));
+    std::mt19937 rng(9060);
+    std::vector<uint8_t> w(weights);
+    for (size_t b = 0; b < weights; b += Q8B) {
+        uint16_t scale = 0x1000 + rng() % 0x1000;
+        std::memcpy(&w[b], &scale, 2);
+        for (int i = 2; i < Q8B; ++i) w[b + i] = (uint8_t) rng();
+    }
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> in(inputs), initial(TM * D);
+    for (auto& x : in) x = dist(rng);
+    for (size_t i = inputs - TM * Q8_NKC; i < inputs; ++i) in[i] = Q8_KC * (1.f + 0.5f * in[i]);
+    for (auto& x : initial) x = dist(rng);
+    std::vector<float> out[2] = {std::vector<float>(output), std::vector<float>(output)};
+    cudaStream_t st = nullptr;
+    float* base = nullptr;
+    bool ok = cudaMalloc((void**) &base, weights + (inputs + output) * 4) == cudaSuccess;
+    if (!ok) { (void) cudaGetLastError(); return false; }
+    float* norm = base + weights / 4;
+    float* bo = norm + D;
+    float* ip = bo + TM * N;
+    float* part = ip + TM * HC;
+    float* ss = part + TM * Q8_NKC * PR;
+    float* result = ss + TM * Q8_NKC;
+    ok = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+         cudaMemcpyAsync(base, w.data(), weights, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+         cudaMemcpyAsync(norm, in.data(), inputs * 4, cudaMemcpyHostToDevice, st) == cudaSuccess;
+    for (int T = 1; ok && T <= TM; ++T) {
+        for (int apply = 0; ok && apply < 2; ++apply) {
+            for (int v = 0; ok && v < 2; ++v) {
+                GrMulti m{};
+                m.T = T;
+                for (int k = 0; k < T; ++k) {
+                    auto& a = m.a[k];
+                    a.R = a.R_out = result + k * D;
+                    a.apply = apply; a.bo_prev = bo + k * N; a.inj_prev = ip + k * HC;
+                    a.w_norm = norm; a.q8_up = (const uint8_t*) base;
+                    a.w_inject = (const uint16_t*) base;   // the up kernel only checks presence
+                    a.rs = result + TM * D + k * HC;
+                    a.inject_out = a.rs + TM * HC;
+                    a.mixed = result + TM * (D + 2 * HC) + k * N;
+                    a.q8_mixed = (uint8_t*) (result + TM * (D + 2 * HC + N) + k * Q);
+                }
+                // Opposite sentinels catch an omitted store; compare only the active output slices below.
+                ok = cudaMemsetAsync(result, v ? 0xaa : 0x55, output * 4, st) == cudaSuccess &&
+                     cudaMemcpyAsync(result, initial.data(), T * D * 4, cudaMemcpyHostToDevice, st) == cudaSuccess;
+                if (!ok) break;
+                static constexpr decltype(&check_v12_up<1>) launch[] = {
+                    check_v12_up<1>, check_v12_up<2>, check_v12_up<3>, check_v12_up<4>, check_v12_up<5>};
+                launch[T - 1](v != 0, m, part, ss, st);
+                ok = cudaGetLastError() == cudaSuccess &&
+                     cudaMemcpyAsync(out[v].data(), result, output * 4, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                     cudaStreamSynchronize(st) == cudaSuccess;
+            }
+            size_t off = 0;
+            for (int width : {D, HC, HC, N, Q}) {
+                if (ok && std::memcmp(out[0].data() + off, out[1].data() + off, T * width * 4)) {
+                    std::fprintf(stderr, "strata hc: V12 mismatch T=%d apply=%d at output offset %zu\n", T, apply, off);
+                    ok = false;
+                }
+                off += TM * width;
+            }
+        }
+    }
+    if (st) (void) cudaStreamDestroy(st);
+    (void) cudaFree(base);
+    (void) cudaGetLastError();
+    return ok;
+}
+#endif
+
 // HIP, the rdna read enabled (STRATA_GR_RDNA=1 / STRATA_HIP_FAST_DEC=1 on gfx11/gfx12): its down is split-K and folded in
 // another order than the plain read, so it cannot be checked bit for bit like the split/staged variants. Checked here with a
 // tolerance on 1..4 tokens, the pending write off and on: a direct call, and the same call replayed from a captured graph
@@ -4944,6 +5242,21 @@ void fused_gr_check() {
     }
 #endif
     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;
+#if defined(__HIPCC__) && !STRATA_GR_FAST_BUILD
+    if constexpr (v12_shape) {
+        if (v12_requested()) {
+            static std::once_flag once[64];
+            std::call_once(once[dev], [dev] {
+                cudaDeviceProp p{};
+                if (cudaGetDeviceProperties(&p, dev) != cudaSuccess || !gfx_arch_is(p.gcnArchName, "gfx1200")) return;
+                const bool ok = gr_v12_check();
+                v12_ok[dev].store(ok);
+                std::fprintf(stderr, "strata hc: HIP%d: STRATA_GR_%s=1 %s\n", dev, v13_requested() ? "V13" : "V12",
+                             ok ? "passed the Q32 bitwise check for T=1..5" : "failed the Q32 check, using the original read");
+            });
+        }
+    }
+#endif
     const int want = env_variant();
     int v70 = 0;
     std::string why70;

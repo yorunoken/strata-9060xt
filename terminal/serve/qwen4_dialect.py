@@ -23,6 +23,16 @@ TOOL_CALL_ID, TOOL_CALL_END_ID = 248058, 248059
 SAMPLING_THINKING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
 SAMPLING_NON_THINKING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0}
 
+#: the thinking budget's wrap-up (#123) in this template's own form.  A past turn renders as `<think>REASONING</think>CONTENT`, both trimmed, so the
+#: shared wrap-up's newlines around </think> never come back and the next turn re-read the whole reply (24k tokens, 38-124 s at 157-230k, 2026-12-08).
+REASONING_WRAP_UP = "I have thought about this long enough; time to give my answer.</think>"
+
+
+def wrap_up(tail: str) -> str:
+    """The wrap-up after thinking whose last characters are `tail`: a blank line first unless the thinking ended on a newline.  One newline added to
+    another makes "\\n\\n", one token where the engine read two, and a thinking that ends in "\\n\\n" plus another blank line re-tokenizes the same way."""
+    return ("" if tail.endswith("\n") else "\n\n") + REASONING_WRAP_UP
+
 #: a client's word -> the template's `reasoning_effort` (None: thinking off)
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}

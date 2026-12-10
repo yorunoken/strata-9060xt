@@ -491,7 +491,7 @@ public:
     // guard_blocked() says so: the caller then takes the entry as before, so the conversation that was active a
     // moment ago keeps its place.
     void guard(uint64_t serial) { guarded_ = serial; guard_blocked_ = false; }
-    void unguard() { guarded_ = 0; }
+    void unguard() { guarded_ = 0; guard_blocked_ = false; }   // (a later make_room is not blocked by an old refusal)
     bool guard_blocked() const { return guard_blocked_; }
     size_t borrowed() const { return borrowed_; }
     void count_borrow() { ++borrowed_; }

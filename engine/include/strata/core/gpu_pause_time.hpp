@@ -52,25 +52,28 @@ inline int64_t gpu_pause_read_ms(const std::string& path) {
     return v;
 }
 
-/// The paused time of process `pid`, summed over every GPU it has (every stats_<gpu id> folder under
-/// <root>/<pid>); -1 when there is none, or any one of them cannot be read (a partial sum would undercount).
+/// The paused time of process `pid`: the largest counter over every GPU it has (every stats_<gpu id> folder under
+/// <root>/<pid>); -1 when there is none, or any one of them cannot be read.  An eviction stops all of the process's
+/// queues on every GPU at once and each GPU counts it, so a sum counts one pause once per GPU (on a 9600X + RX 9060 XT
+/// the iGPU, which the engine opens but does not use, counted every pause again).  The largest counter is the time
+/// the process was stopped.
 inline int64_t gpu_pause_ms(const char* root, long pid) {
 #if defined(__linux__)
     const std::string dir = std::string(root) + "/" + std::to_string(pid);
     DIR* d = opendir(dir.c_str());
     if (d == nullptr) return -1;
-    int64_t sum = 0;
+    int64_t most = 0;
     int gpus = 0;
     bool bad = false;
     while (const dirent* e = readdir(d)) {
         if (std::strncmp(e->d_name, "stats_", 6) != 0) continue;
         const int64_t v = gpu_pause_read_ms(dir + "/" + e->d_name + "/evicted_ms");
         if (v < 0) { bad = true; break; }
-        sum += v;
+        if (v > most) most = v;
         ++gpus;
     }
     closedir(d);
-    return bad || gpus == 0 ? -1 : sum;
+    return bad || gpus == 0 ? -1 : most;
 #else
     (void) root;
     (void) pid;

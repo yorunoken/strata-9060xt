@@ -108,6 +108,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/platform/direct_file.cpp)
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
+      src/kernels/cuda/mlp_router.cu
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
       src/kernels/hip/hip_unsloth_wmma.cu
       src/kernels/hip/hip_unsloth_dp4a.cu)
@@ -146,6 +147,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(qsa_prompt_attn_parity src/kernels/qsa_prompt_attn_parity.cpp)
     target_include_directories(qsa_prompt_attn_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels CUDA::cudart)
+  elseif((STRATA_BUILD_TESTS OR STRATA_PARITY_PROMPT_ATTN) AND STRATA_ENABLE_HIP)   # the source's gfx11 / gfx12 checks
+    set_source_files_properties(src/kernels/qsa_prompt_attn_parity.cpp PROPERTIES LANGUAGE HIP)
+    add_executable(qsa_prompt_attn_parity src/kernels/qsa_prompt_attn_parity.cpp)
+    target_include_directories(qsa_prompt_attn_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
   # PR #3943: STRATA_PATTN_SM60's score and value kernels against the decode kernels' output (the Daily's chunk kernel and
   # the merge), bitwise, on random int8 K/V (GPU, synthetic, no model).  Only in the experimental sm_60 build; it skips
@@ -522,6 +528,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(kv_host_dma_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME kv_host_dma_parity COMMAND kv_host_dma_parity)
     set_tests_properties(kv_host_dma_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
+  # rx9060: the decode attention's PR #540 chunk kernel against the default one, bitwise, on the HIP builds too (not built by default)
+  if(NOT TARGET qsa_merge_daily_parity)
+    add_executable(qsa_merge_daily_parity EXCLUDE_FROM_ALL src/kernels/qsa_merge_daily_parity.cpp)
+    target_include_directories(qsa_merge_daily_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_merge_daily_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
 
   # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
@@ -1001,6 +1014,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(verify_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME verify_parity COMMAND verify_parity --selftest)
   endif()
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_HIP AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    add_executable(gr_v12_bench src/kernels/gr_v12_bench.cpp)
+    target_include_directories(gr_v12_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(gr_v12_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  endif()
   # BW-DENSE: the v3 read's weight-prefetch variants against the plain v3 read, bit for bit, and their cold-weight time
   add_executable(gr_v3_screen src/kernels/gr_v3_screen.cpp)
   target_include_directories(gr_v3_screen PRIVATE ${_strata_gpu_include_directories})
@@ -1153,6 +1171,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(resident_plan_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(resident_plan_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME resident_plan_parity COMMAND resident_plan_parity)
+  # STRATA_RHP_FUSE, STRATA_ROWS_COMBINE: the fused verify launches against the launches they replace, memcmp
+  add_executable(verify_fuse_parity src/kernels/verify_fuse_parity.cpp)
+  target_include_directories(verify_fuse_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(verify_fuse_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME verify_fuse_parity COMMAND verify_fuse_parity)
   # #783 PR-g: the multi-token hyper-connection read/write (exact-T projections under them) against the single-token calls
   add_executable(gr_multi_parity src/kernels/gr_multi_parity.cpp)
   target_include_directories(gr_multi_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1213,6 +1236,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(qsa_topk_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(qsa_topk_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME qsa_topk_parity COMMAND qsa_topk_parity --selftest)
+  if(STRATA_ENABLE_HIP)
+    add_test(NAME qsa_topk_split_hip_parity COMMAND qsa_topk_parity --split-hip)
+    set_tests_properties(qsa_topk_split_hip_parity PROPERTIES ENVIRONMENT "STRATA_TOPK_SPLIT_HIP=1" SKIP_RETURN_CODE 77)
+  endif()
   # the register kernel from the smallest prompt batch (the line gfx1151 moves to 4096 blocks): same ids at every case
   add_test(NAME qsa_topk_parity_reg_always COMMAND qsa_topk_parity --selftest)
   set_tests_properties(qsa_topk_parity_reg_always PROPERTIES ENVIRONMENT "STRATA_TOPK_REG_MIN_BLOCKS=0")

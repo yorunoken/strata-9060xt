@@ -314,6 +314,19 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// STRATA_KV_HOST_GROW=1 (rx9060 fork): the streamed states' host copies are pinned as the context grows, not whole
+/// at start.  true when at least one state's copy is.
+bool qsa_kv_host_grow();
+/// Host bytes pinned now for the copies (qsa_kv_host_bytes() when nothing grows).
+uint64_t qsa_kv_host_pinned_bytes();
+/// Pins the growing copies for `cells` cells (whole steps), before anything on the device reads or writes past what
+/// is pinned.  A growing copy is re-registered whole (a copy across two registrations fails), so `quiesce` must leave
+/// nothing running on the device; it is called only when something grows.  false: the RAM or the driver refused (a
+/// line says so).  Always true when nothing grows.
+bool qsa_kv_host_ensure(int64_t cells, const std::function<void()>& quiesce);
+/// After a refused qsa_kv_host_ensure: true when what was pinned before still is (the refused copy got its old prefix
+/// back), so the cells in use can still be read; false when even that was refused, and the engine must stop.
+bool qsa_kv_host_intact();
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

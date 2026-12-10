@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/wave_pad.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -35,6 +36,10 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "s26_tsum.cuh"
+#include "swiglu_q81_lane.cuh"
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+#include "strata/kernels/mlp_fuse.hpp"
+#endif
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
 #endif
@@ -186,14 +191,7 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
                                                    Q81Block* __restrict__ y, int n_in) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
-    const float gi = gate[i];
-    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
-    const float amax = warp_max(fabsf(xi));
-    const float sum = warp_sum(xi);
-    const float d = q8_1_finite(amax / 127.0f);   // #606, as native_quantize_q8_1_kernel: finite blocks bit for bit
-    const int8_t q = q8_1_quant(xi, d, amax);
-    y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+    mmvq::swiglu_quantize_lane(gate, up, y, i);
 }
 
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
@@ -1262,96 +1260,7 @@ __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
                                          const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
-    const Q81Block* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
-    float* STRATA_PDL_RESTRICT y = y_;
-    constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    int bxi = int(blockIdx.x);
-    if constexpr (PAIR) {
-        if (bxi >= n_out / ROWS) { bxi -= n_out / ROWS; w = w2; y = y2; }
-    }
-    const int row0 = ROWS * bxi;
-    const int blocks_per_row = n_in / F::DIV;
-    const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
-    float tmp[NCOLS][ROWS] = {};
-    int kbx = tid / F::T;
-    if constexpr (kPdlPrefetch) {
-        // PDL (pdl.hpp): the first block's weights are loaded before waiting for the activations, then that block
-        // is applied exactly as the loop below would apply it (the same rows, columns and order)
-        typename F::W w0[ROWS];
-        const int kqs = F::kqs(tid);
-        if (kbx < blocks_per_row) {
-#pragma unroll
-            for (int i = 0; i < ROWS; ++i)
-                if (row0 + i < n_out) w0[i] = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
-        }
-        pdl_trigger();
-        pdl_wait();
-        if (kbx < blocks_per_row) {
-            const int kby = kbx * F::KBY;
-#pragma unroll
-            for (int i = 0; i < ROWS; ++i) {
-                if (row0 + i < n_out) {
-#pragma unroll
-                    for (int j = 0; j < NCOLS; ++j)
-                        tmp[j][i] += F::apply(w0[i], x + std::size_t(j) * x_stride + kby, kqs);
-                }
-            }
-        }
-        kbx += BPI;
-    }
-    for (; kbx < blocks_per_row; kbx += BPI) {
-        const int kby = kbx * F::KBY;
-        const int kqs = F::kqs(tid);
-#pragma unroll
-        for (int i = 0; i < ROWS; ++i) {
-            if (row0 + i < n_out) {
-                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                const typename F::W wv = F::load(w + block, kqs);      // once per (row, block)
-#pragma unroll
-                for (int j = 0; j < NCOLS; ++j)                         // then per column
-                    tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
-            }
-        }
-    }
-    __shared__ float partial[NW - 1 > 0 ? NW - 1 : 1][NCOLS][ROWS][WARP];
-    if (threadIdx.y > 0) {
-#pragma unroll
-        for (int j = 0; j < NCOLS; ++j)
-#pragma unroll
-            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
-    }
-    __syncthreads();
-    if (threadIdx.y > 0) return;
-    if constexpr (TS) {
-        constexpr int V = NCOLS * ROWS, P = s26ts::pow2_ceil(V);
-        float v[P];
-#pragma unroll
-        for (int j = 0; j < NCOLS; ++j)
-#pragma unroll
-            for (int i = 0; i < ROWS; ++i) {
-#pragma unroll
-                for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
-                v[j * ROWS + i] = tmp[j][i];
-            }
-#pragma unroll
-        for (int k = V; k < P; ++k) v[k] = 0.0f;
-        const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
-        const int k = s26ts::tsum_token<P>(int(threadIdx.x));
-        const int j = k / ROWS, i = k % ROWS;
-        if (int(threadIdx.x) == s26ts::tsum_lane<P>(k) && k < V && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = sum;
-        return;
-    }
-#pragma unroll
-    for (int j = 0; j < NCOLS; ++j) {
-#pragma unroll
-        for (int i = 0; i < ROWS; ++i) {
-#pragma unroll
-            for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
-            tmp[j][i] = warp_sum(tmp[j][i]);
-            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
-        }
-    }
+#include "mmvq_multi_body.cuh"
 }
 
 // MODEL-UPDATE: the dense Q8_0 projections of Unsloth's files (all of attention, SSM and the shared expert are Q8_0
@@ -1674,6 +1583,11 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
     }
 }
 #endif
+// STRATA_WAVE_PAD=1 (wave_pad.hpp): one block more than the rows need.  Its rows are past n_out, and the body loads and writes
+// only rows below n_out.  Batch 106 (gfx1200, stories at 27k): the attention layers' K / V projections (Q8_0, 512 rows, one
+// row a block) 17.0 -> 5.6 us, the other shapes within +-1%.
+static unsigned wave_pad_blocks() { return wave_pad() ? 1u : 0u; }
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1684,7 +1598,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
 #endif
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
-        const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
+        const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2) + wave_pad_blocks();
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2, false, false>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
                    (const typename F::Block*) nullptr, (float*) nullptr);
         return;
@@ -1699,13 +1613,21 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
-    if ((rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
-        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
-        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+    // STRATA_MMVQ_ROWS1_MAX=n: one row a block where n_out <= n (bitwise the same, as above). RX 9060 XT (32 CUs), 2-4
+    // columns: Q6_K 2048 -> 512 15.0 -> 4.4-5.5 us, 4096 -> 2048 31 -> 23.5 us at 2 columns, while the 4096 / 8192-row
+    // projections lose 2-4 us at 3-4 columns with one row, so the threshold keeps them on two
+    static const int rows1_max = [] {
+        const char* v = std::getenv("STRATA_MMVQ_ROWS1_MAX");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    if ((rows1 || n_out <= rows1_max || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
+        const unsigned blocks1 = unsigned(n_out) + wave_pad_blocks();
+        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(blocks1), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(blocks1), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
         return;
     }
     constexpr int ROWS = 2;
-    const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
+    const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS) + wave_pad_blocks();
     if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
     else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
 }
@@ -2598,10 +2520,10 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
-        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS) + wave_pad_blocks();
         native_small_mmvq_kernel<Weight, Qi, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_small_mmvq_kernel<Weight, Qi, false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_small_mmvq_kernel<Weight, Qi, false><<<unsigned(n_out) + wave_pad_blocks(), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -3665,10 +3587,20 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
     using F = SmallTraits<Q80Block, 8>;
     const dim3 threads(WARP, WARPS);
     if (s26_tsum_on())
-        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true><<<unsigned(2 * n_out) + wave_pad_blocks(), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
     else
-        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true><<<unsigned(2 * n_out) + wave_pad_blocks(), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
 }
+
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+bool mlp_shared_supported(const MlpShared& sh, int n) {
+    static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
+    const auto& packed = q8_packed_registry();
+    return n >= 1 && n <= 4 && (n == 1 || !rows) && g_multi_exact && !s26_tsum_on() &&
+           sh.gate_weight && sh.up_weight && sh.down_weight &&
+           !packed.count(sh.gate_weight) && !packed.count(sh.up_weight) && !packed.count(sh.down_weight);
+}
+#endif
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {

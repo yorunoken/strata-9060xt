@@ -157,6 +157,20 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
                                                                                            groups, epsilon);
     check_launch();
 }
+void native_qsa_rms_norm_256(const float* input, const float* gamma, float* output, int n_cols, int groups,
+                             int n_rows, float epsilon, void* stream) {
+    const auto count = elements(n_cols, n_rows);
+    if (groups < 0) throw std::invalid_argument("native QSA requires nonnegative group count");
+    if (!std::isfinite(epsilon) || epsilon < 0.0f)
+        throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
+    buffers(input, count * 4, gamma, std::size_t(n_cols) * (groups ? groups : 1) * 4, output, stream);
+    const auto cs = static_cast<cudaStream_t>(stream);
+    if (groups == 0)
+        norm<256><<<unsigned(n_rows), 256, 0, cs>>>(input, gamma, output, n_cols, epsilon);
+    else
+        norm_grouped<256><<<unsigned(n_rows), 256, 0, cs>>>(input, gamma, output, n_cols, groups, epsilon);
+    check_launch();
+}
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream) {
     const auto count = elements(head_dim, n_head);

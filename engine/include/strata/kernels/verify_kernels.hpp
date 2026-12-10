@@ -62,9 +62,24 @@ struct GdnGroups {
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream);
+/// STRATA_GDN_FOLD (rx9060): the previous window's kept rows, which the commit graph stashed instead of running them into
+/// the state (gdn_fold_commit_layers).  Pointers of layer 0: layer l's h rows at h + l * n_max * conv_channels, its
+/// gate / beta rows at gate / beta + l * n_max * h_v, its pending count n[l] and arrival counter arrive[l] (both zero when
+/// nothing is pending).
+struct GdnFold {
+    float* h = nullptr;
+    float* gate = nullptr;
+    float* beta = nullptr;
+    int32_t* n = nullptr;
+    uint32_t* arrive = nullptr;
+};
+/// `fold` (one layer's GdnFold, only on a window's first token group: t_out_begin 0): the layer's pending rows run first,
+/// the state they give is written (what the commit would have written), then the window's rows as without it; the count
+/// is consumed (zeroed by the last block).  The same arithmetic in the same order as commit + step: bitwise.
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr,
+                         const GdnFold* fold = nullptr);
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
@@ -74,6 +89,23 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+/// STRATA_GDN_FOLD: gdn_commit_layers with the recurrence deferred - the conv histories are committed as there, the first
+/// *n_keep rows of every layer's h / gate / beta are copied to `fold` and its counts set to *n_keep.  The next window's
+/// gdn_step_norm_multi (given the layer's fold) or gdn_fold_flush_layers runs them.  Returns false (nothing launched)
+/// where gdn_commit_layers would, or when n_max is past kVerifyMaxT.
+bool gdn_fold_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                            const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                            int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep,
+                            const GdnFold& fold, void* stream);
+/// STRATA_GDN_FOLD: runs every layer's pending rows into its state with the commit's own kernel body, then zeroes the
+/// counts.  For the state's readers other than the window step (wait_commit, a commit that finds rows still pending).
+void gdn_fold_flush_layers(float* state, int64_t state_stride, const GdnFold& fold, int conv_channels, int h_k, int h_v,
+                           int n_max, int n_layers, void* stream);
+/// Explicit state grid for CUDA/HIP: zero uses the regular grid, a positive count uses persistent blocks.
+bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                       const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream,
+                       int blocks);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
@@ -148,6 +180,14 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
+/// STRATA_RHP_FUSE=1 (CUDA / HIP, n_tok in 1..8): the 256 x 8 top-K on the logits (native_router_topk_logits), the
+/// partial-VRAM hit plan (resident_hits_plan) and the residency-aware doorbell (doorbell_publish_res) in one launch.
+/// The same bodies as those three kernels, so the same ids, weights, plan and published rows.
+bool route_hits_publish_256x8_enabled();
+void route_hits_publish_256x8(const float* logits, int32_t* ids, float* weights, int n_tok, const int32_t* res_layer,
+                              int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                              int32_t* plan, long long capx, const float* x, int64_t nx, float* x_out, int32_t* ids_out,
+                              uint32_t* d_seq, void* stream);
 #endif
 /// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,

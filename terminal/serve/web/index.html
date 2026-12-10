@@ -271,6 +271,10 @@
     <button class="st-btn st-btn--icon" id="drawer-close" aria-label="Close" data-i18n-label="close">
       <svg class="st-icon"><use href="web/sprite.svg#i-chevron"/></svg></button></div>
   <div class="st-drawer__body">
+    <div class="st-field">
+      <label class="st-label" for="s-system"><span data-i18n="drawer.system">System prompt</span> <output data-i18n="drawer.systemNote">empty = none</output></label>
+      <textarea class="st-input sys-prompt" id="s-system" rows="4"></textarea>
+    </div>
     <div class="st-field" id="thinking-field">
       <label class="st-label" for="s-thinking"><span data-i18n="drawer.thinking">Thinking</span> <output id="o-thinking"></output></label>
       <div class="seg" id="s-thinking" role="radiogroup" aria-label="Thinking" data-i18n-label="drawer.thinking">

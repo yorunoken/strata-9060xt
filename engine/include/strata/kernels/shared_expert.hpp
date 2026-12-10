@@ -25,6 +25,9 @@ namespace strata::kernels {
 /// In this mode shared_expert requires its optional unrounded x_f32 input.
 void shared_expert_set_native_bf16(bool enabled);
 bool shared_expert_native_bf16_enabled();
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+bool fused_swiglu_q81_enabled();
+#endif
 
 /// Optional native GGUF projections. Each supported type with nonnull data
 /// replaces only that canonical projection; absent or unsupported entries fall

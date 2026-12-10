@@ -27,7 +27,10 @@ int main(int argc, char** argv) {
     int32_t hdr[4];
     if (std::fread(hdr, 4, 4, f) != 4) return 2;
     const int n_ctx = hdr[0], anchor = hdr[1], vp = hdr[2];
-    const int H = 2560, tapn = 5 * H;
+    std::string err;
+    Dflash2Drafter d;
+    if (!d.load(argv[1], 0, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    const int H = hdr[3] > 0 ? hdr[3] : 2560, tapn = d.n_taps() * H;   // (hdr[3]: the hidden width; older cases wrote 0 for Flash-Next's 2560)
     std::vector<float> taps((size_t) n_ctx * tapn), emb(2 * H), fn_ref(8 * H);
     std::vector<int32_t> dvocab(vp), tok_ref(7);
     std::vector<float> prob_ref(7);
@@ -39,9 +42,6 @@ int main(int argc, char** argv) {
     std::fclose(f);
     if (!ok) { std::fprintf(stderr, "case file is cut short\n"); return 2; }
 
-    std::string err;
-    Dflash2Drafter d;
-    if (!d.load(argv[1], 0, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     float *d_taps = nullptr, *d_emb = nullptr;
     uint8_t* d_head = nullptr;
     cudaMalloc((void**) &d_taps, taps.size() * 4);

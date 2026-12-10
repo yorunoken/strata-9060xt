@@ -616,6 +616,13 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 #endif
             dev_ = d;
         }
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+        if (const char* v = std::getenv("STRATA_COLD_LOCK"); host_ && v && std::strcmp(v, "1") == 0) {
+            const auto lock = strata::platform::lock_resident(host_, bytes_);
+            std::fprintf(stderr, "strata cold lock: embedding %.0f MiB locked (%s)\n",
+                         (double) lock.locked_bytes / (1ull << 20), lock.note.c_str());
+        }
+#endif
         type_ = (int) t->type;
         n_embd_ = n_embd;
         n_vocab_ = n_vocab;

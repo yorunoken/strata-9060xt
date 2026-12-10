@@ -96,6 +96,25 @@ namespace {
 
 constexpr float EPS = 1e-6f;
 
+void mtp_rms_norm(const float* input, const float* gamma, float* output, int cols, int rows, cudaStream_t cs,
+                  int groups = 0) {
+    using namespace strata::kernels;
+#if defined(STRATA_USE_HIP)
+    static const bool norm256 = [] {
+        const char* value = std::getenv("STRATA_MTP_NORM256");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (norm256 && cols >= 1024) {
+        native_qsa_rms_norm_256(input, gamma, output, cols, groups, rows, EPS, cs);
+        return;
+    }
+#endif
+    if (groups)
+        native_qsa_rms_norm_grouped(input, gamma, output, cols, groups, rows, EPS, cs);
+    else
+        native_qsa_rms_norm_weighted(input, gamma, output, cols, rows, EPS, cs);
+}
+
 // #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
 bool mtp_catchup_all() {
     static const bool on = [] {
@@ -1211,14 +1230,14 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
-        native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+        mtp_rms_norm(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
         g_mp.stamp(1, cs);
         if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
-            native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+            mtp_rms_norm(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) (T * HC), cs, (int) HC);
         else
-            native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+            mtp_rms_norm(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
@@ -1262,7 +1281,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) NKV, (int) HD,
                                      (int) s.n_rot, EPS, rope_scaling(), pos, cs);
         } else {
-            native_qsa_rms_norm_weighted(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS, cs);
+            mtp_rms_norm(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), cs);
             for (int t = 0; t < T; ++t) {
                 float* kc = kcur_ + t * NKV * HD;
                 if (native_rope_enabled()) native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos + t * NH, cs);
@@ -1302,7 +1321,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
 void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs) {
     using namespace strata::kernels;
     const QsaShapes s = shapes_of(*g_);
-    native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
+    mtp_rms_norm(data, gamma, data, cols, rows, cs);
     if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
     else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
 }
@@ -2379,13 +2398,13 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             embedding_gather_dev(codes, scales, offsets, tok_d, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
-        native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+        mtp_rms_norm(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
         if (hnorm_stream_)
-            native_qsa_rms_norm_grouped(Rin_d, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+            mtp_rms_norm(Rin_d, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) (T * HC), cs, (int) HC);
         else
-            native_qsa_rms_norm_weighted(Rin_d, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+            mtp_rms_norm(Rin_d, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
@@ -2416,7 +2435,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) NKV, (int) HD,
                                      (int) s.n_rot, EPS, rope_scaling(), pos_d, cs);
         } else {
-            native_qsa_rms_norm_weighted(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS, cs);
+            mtp_rms_norm(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), cs);
             for (int t = 0; t < T; ++t) {
                 float* kc = kcur_ + (size_t) t * NKV * HD;
                 if (native_rope_enabled())
@@ -2475,7 +2494,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 err = "mtp batch: q split failed";
                 return false;
             }
-            native_qsa_rms_norm_weighted(qcur_, f32("self_attn.q_norm.weight"), qcur_, (int) HD, (int) (T * NH), EPS, cs);
+            mtp_rms_norm(qcur_, f32("self_attn.q_norm.weight"), qcur_, (int) HD, (int) (T * NH), cs);
             if (native_rope_enabled()) {
                 native_rope_apply(qcur_, qcur_, (int) (T * NH), (int) HD, (int) s.n_rot, rope_scaling(), pos_d, cs);
             } else {

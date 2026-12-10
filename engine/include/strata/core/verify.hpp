@@ -273,7 +273,10 @@ public:
 #endif
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
-    bool commit(int n_keep, std::string& err);
+    /// `fold` (STRATA_GDN_FOLD=1, a decode loop's commit): the GDN layers' kept rows are stashed and the next window's
+    /// first GDN steps run them into the state (bitwise the commit's state, gdnbench --parity); wait_commit runs them if
+    /// anything else comes first.  Without the switch, or where it does not apply, the plain commit.
+    bool commit(int n_keep, std::string& err, bool fold = false);
 
     /// Is the last window's state change still undone (only `commit` / `pl_commit_async` advances it)?  False for a one-token
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
@@ -720,6 +723,7 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
+    bool capture_commit_graph(bool fold, cudaGraphExec_t& exec, std::string& err);   // the plain or the STRATA_GDN_FOLD graph
     bool record_window(int T, cudaStream_t cs, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
@@ -837,6 +841,14 @@ private:
     void pcie_balance_window(int64_t steps, int G);
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
+    // STRATA_GDN_FOLD=1 (rx9060, opt-in): see commit(). The stash is in the arena (layer 0's pointers; fold_.h null: off).
+    strata::kernels::GdnFold fold_{};
+    cudaGraphExec_t commit_fold_exec_ = nullptr;   ///< the commit graph that stashes (null: not available here)
+    int64_t fold_layers_ = 0;                      ///< the GDN layers the stash covers (from layer 0)
+    bool fold_live_ = false;                       ///< a fold commit ran and no window has run its rows yet
+    bool fold_off_ = false;                        ///< batch slots took this verifier: no fold from then on
+    bool fold_window() const;                      ///< the single-slot window steps take the fold
+    bool fold_flush(std::string& err);             ///< the pending rows into the state, on cs_ (no wait)
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
 #ifdef STRATA_WITH_LOOP
@@ -882,7 +894,7 @@ private:
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
-    int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
+    int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's per-verifier scratch on CUDA or HIP
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block

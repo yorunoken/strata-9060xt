@@ -7,8 +7,10 @@
 // (the rule's ties go to the lowest index).  The dispatch is called as a decode window calls it (no block count) and as
 // the prompt path does (with the call's largest block count).  The reference and the dispatched kernel are also timed.
 //
-// Usage: qsa_topk_parity --selftest
+// Usage: STRATA_TOPK_SPLIT_HIP=1 qsa_topk_parity --split-hip   (gfx1200, captured wide vs split)
+//        qsa_topk_parity --selftest
 //        qsa_topk_parity CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] [COUNT=1]   (COUNT=0: no block count)
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
 
@@ -29,10 +31,8 @@ void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
 
-bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted) {
-    const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t max_blocks = capacity / s.idx_block + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
-    std::vector<int32_t> steps((size_t) (nq * k::kStepCount));
+void fill_case(int64_t ctx, int64_t nq, int64_t capacity, const k::QsaShapes& s, int64_t max_blocks,
+               std::vector<int32_t>& steps, std::vector<float>& scores, std::vector<float>& tied) {
     for (int64_t i = 0; i < nq; ++i) {
         int32_t* st = steps.data() + i * k::kStepCount;
         const int64_t pos = ctx - nq + i;
@@ -43,7 +43,6 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
     }
     std::mt19937 rng((uint32_t) (ctx * 31 + capacity));
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<float> scores((size_t) (nq * max_blocks)), tied(scores.size()), equal(scores.size(), 0.25f);
     for (int64_t i = 0; i < nq; ++i) {
         const int32_t* st = steps.data() + i * k::kStepCount;
         float* row = scores.data() + i * max_blocks;
@@ -53,6 +52,14 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
         for (int64_t b = 0; b < max_blocks; ++b)
             tied[(size_t) (i * max_blocks + b)] = row[b] > 1e8f ? row[b] : std::floor(row[b] * 8.0f) / 8.0f;   // ~64 levels
     }
+}
+
+bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted) {
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t max_blocks = capacity / s.idx_block + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    std::vector<int32_t> steps((size_t) (nq * k::kStepCount));
+    std::vector<float> scores((size_t) (nq * max_blocks)), tied(scores.size()), equal(scores.size(), 0.25f);
+    fill_case(ctx, nq, capacity, s, max_blocks, steps, scores, tied);
     int32_t *d_steps = nullptr, *ids_ref = nullptr, *ids_new = nullptr;
     float* d_scores = nullptr;
     ck(cudaMalloc(&d_steps, steps.size() * 4), "malloc");
@@ -93,8 +100,8 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
     };
     const float t_ref = timed([&] { k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr); });
     const float t_new = timed([&] { k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active); });
-    cudaEventDestroy(e0); cudaEventDestroy(e1);
-    cudaFree(d_steps); cudaFree(d_scores); cudaFree(ids_ref); cudaFree(ids_new);
+    ck(cudaEventDestroy(e0), "free event"); ck(cudaEventDestroy(e1), "free event");
+    ck(cudaFree(d_steps), "free"); ck(cudaFree(d_scores), "free"); ck(cudaFree(ids_ref), "free"); ck(cudaFree(ids_new), "free");
     const bool ok = same_cont == nq && same_tied == nq && same_equal == nq;
     std::printf("%s context %lld under a capacity of %lld (%lld blocks), %lld queries %s: reference %.3f ms, "
                 "dispatched %.3f ms (%.1fx); identical ids: continuous %lld/%lld, 64 levels %lld/%lld, equal scores "
@@ -104,9 +111,124 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
                 (long long) nq, (long long) same_equal, (long long) nq);
     return ok;
 }
+#if defined(STRATA_USE_HIP)
+// One graph per arm and query count. All depths and score patterns replay those same graphs and scratch.
+bool split_windows(int nq) {
+    constexpr int capacity = 262144, reps = 48, samples = 7;
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t stride = capacity / s.idx_block + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t scratch_ints = k::qsa_topk_split_hip_scratch_ints(nq, stride);
+    if (scratch_ints <= 0) {
+        std::fprintf(stderr, "split disabled: set STRATA_TOPK_SPLIT_HIP=1 and unset STRATA_TOPK_OLD\n");
+        return false;
+    }
+    std::vector<int32_t> steps(nq * k::kStepCount), wide(nq * cap), split(wide.size());
+    std::vector<float> random(nq * stride), tied(random.size()), equal(random.size(), 0.25f);
+    int32_t *d_steps, *ids[2], *scratch;
+    float* d_scores;
+    const size_t id_bytes = wide.size() * sizeof(int32_t);
+    ck(cudaMalloc(&d_steps, steps.size() * sizeof(int32_t)), "steps");
+    ck(cudaMalloc(&d_scores, random.size() * sizeof(float)), "scores");
+    for (auto& out : ids) ck(cudaMalloc(&out, id_bytes), "ids");
+    ck(cudaMalloc(&scratch, scratch_ints * sizeof(int32_t)), "scratch");
+
+    cudaStream_t stream;
+    cudaGraphExec_t exec[2];
+    cudaEvent_t start, end;
+    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    ck(cudaEventCreate(&start), "event");
+    ck(cudaEventCreate(&end), "event");
+    for (int arm = 0; arm < 2; ++arm) {
+        cudaGraph_t graph;
+        ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+        if (arm == 0)
+            k::qsa_block_topk(d_scores, d_steps, nq, stride, cap, s, ids[arm], stream);
+        else
+            k::qsa_block_topk_long(d_scores, d_steps, nq, stride, cap, s, ids[arm], stream, -1, scratch);
+        ck(cudaStreamEndCapture(stream, &graph), "end capture");
+        size_t nodes = 0;
+        ck(cudaGraphGetNodes(graph, nullptr, &nodes), "graph nodes");
+        if (nodes != (arm == 0 ? 1u : 6u)) {
+            std::fprintf(stderr, "unexpected %s graph (%zu nodes)\n", arm == 0 ? "wide" : "split", nodes);
+            std::exit(2);
+        }
+        ck(cudaGraphInstantiate(&exec[arm], graph, 0), "instantiate");
+        ck(cudaGraphDestroy(graph), "free graph");
+    }
+
+    bool ok = true;
+    for (const int depth : {8000, 27000, 64000, 105000, 160000, 239000}) {
+        // Check both an exact-depth window and one ending three cells later, including at nq=1.
+        for (const int ctx : {depth + 3, depth}) {
+            fill_case(ctx, nq, capacity, s, stride, steps, random, tied);
+            ck(cudaMemcpy(d_steps, steps.data(), steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "upload steps");
+            for (const auto* pattern : {&equal, &tied, &random}) {
+                ck(cudaMemcpy(d_scores, pattern->data(), pattern->size() * sizeof(float), cudaMemcpyHostToDevice), "upload scores");
+                for (int arm = 0; arm < 2; ++arm) {
+                    ck(cudaMemsetAsync(ids[arm], arm == 0 ? 0xff : 0xfe, id_bytes, stream), "poison ids");
+                    ck(cudaGraphLaunch(exec[arm], stream), "replay");
+                }
+                ck(cudaStreamSynchronize(stream), "replay sync");
+                ck(cudaMemcpy(wide.data(), ids[0], id_bytes, cudaMemcpyDeviceToHost), "read wide");
+                ck(cudaMemcpy(split.data(), ids[1], id_bytes, cudaMemcpyDeviceToHost), "read split");
+                if (std::memcmp(wide.data(), split.data(), id_bytes) != 0) {
+                    const auto i = std::mismatch(wide.begin(), wide.end(), split.begin()).first - wide.begin();
+                    std::fprintf(stderr, "FAIL n_kv=%d nq=%d %s row=%lld slot=%lld wide=%d split=%d\n",
+                                 ctx, nq, pattern == &random ? "random" : pattern == &tied ? "tied" : "equal",
+                                 (long long) (i / cap), (long long) (i % cap), wide[i], split[i]);
+                    ok = false;
+                }
+            }
+        }
+        // Last replay used random scores at the exact depth. Alternate arm order between samples.
+        float us[2][samples];
+        for (int r = 0; r < samples; ++r) {
+            for (int i = 0; i < 2; ++i) {
+                const int arm = (i + r) % 2;
+                ck(cudaEventRecord(start, stream), "start");
+                for (int j = 0; j < reps; ++j) ck(cudaGraphLaunch(exec[arm], stream), "timed replay");
+                ck(cudaEventRecord(end, stream), "end");
+                ck(cudaEventSynchronize(end), "timing sync");
+                float ms;
+                ck(cudaEventElapsedTime(&ms, start, end), "elapsed");
+                us[arm][r] = ms * 1000 / reps;
+            }
+        }
+        for (auto& times : us) std::sort(times, times + samples);
+        std::printf("n_kv=%d nq=%d wide_us=%.2f split_us=%.2f\n", depth, nq, us[0][samples / 2], us[1][samples / 2]);
+    }
+    ck(cudaEventDestroy(start), "free event");
+    ck(cudaEventDestroy(end), "free event");
+    for (auto graph : exec) ck(cudaGraphExecDestroy(graph), "free executable");
+    ck(cudaStreamDestroy(stream), "free stream");
+    for (auto out : ids) ck(cudaFree(out), "free ids");
+    ck(cudaFree(scratch), "free scratch");
+    ck(cudaFree(d_scores), "free scores");
+    ck(cudaFree(d_steps), "free steps");
+    return ok;
+}
+#endif
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(STRATA_USE_HIP)
+    if (argc == 2 && std::strcmp(argv[1], "--split-hip") == 0) {
+        int device;
+        cudaDeviceProp prop{};
+        ck(cudaGetDevice(&device), "device");
+        ck(cudaGetDeviceProperties(&prop, device), "device properties");
+        if (!k::gfx_arch_is(prop.gcnArchName, "gfx1200") || prop.warpSize != 32) {
+            std::printf("SKIP split HIP on %s (wave%d)\n", prop.gcnArchName, prop.warpSize);
+            return 77;
+        }
+        std::printf("%s %s wave%d, cap 262144 cells; median of 7 x 48 graph replays, us/call\n",
+                    prop.name, prop.gcnArchName, prop.warpSize);
+        bool ok = true;
+        for (int nq = 1; nq <= 4; ++nq) ok = split_windows(nq) && ok;
+        std::printf("qsa_topk_parity --split-hip: %s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+#endif
     if (argc > 1 && std::strcmp(argv[1], "--selftest") == 0) {
         // {context, capacity}: both sides of the register kernel's reach (33,792 blocks = 135,168 cells), short
         // contexts under a long capacity (fewer blocks than the kernel's threads; a prompt batch below the dispatch's
