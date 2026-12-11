@@ -13,6 +13,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/wave_pad.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -7044,13 +7045,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            L.gu_type == 40) &&
                           L.n_ff % 32 == 0;
     if (fused_gu && g_exp_phase != 2) {
-        const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13)
 #ifdef STRATA_Q6K_EXPERTS
                                                                 || L.gu_type == 14
 #endif
                                                                 );   // K-quant / Q8_0 gate-up of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
+        // STRATA_WAVE_PAD=1 (wave_pad.hpp): the 512-thread kernel gets one more row of groups on a 1,024 / 2,048-wave
+        // grid; its blocks return at g >= *n_groups (n_groups <= cap_groups).  Qwen4 on gfx1200 (batch 114, 2026-12-10):
+        // the drafter's Q8_0 gate-up, 16 x 8 blocks, p50 44.6 -> 38.9 us; the 256-thread IQ kernels of the 1- and
+        // 2-token verify windows did not gain (16 x 8: 30.8 -> 31.4 us, 16 x 16: 41.4 -> 42.6), so they keep their grid.
+        const unsigned gx = (unsigned) (L.n_ff / 32);
+        const dim3 gl(gx, (unsigned) cap_groups + (nt512 ? wave_pad_more((long long) gx * cap_groups, 512) : 0u));
         if (nt512) {
             switch (L.gu_type) {
                 case 8:  native_gu_fused_kernel<8, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;

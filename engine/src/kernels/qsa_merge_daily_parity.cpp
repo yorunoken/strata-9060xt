@@ -265,27 +265,30 @@ struct Harness {
                 entry_same = false;
             }
         }
-        // The Daily's chunk kernel on the same inputs, into NaN-filled scratch, merged by both mergers.
+        // The Daily's chunk kernel (1, and 2: with STRATA_ATTN_NC=4) on the same inputs, into NaN-filled scratch, merged
+        // by both mergers.
         bool daily_same = true;
         const size_t scratch_bytes = (size_t) k::qsa_decode_attn_scratch_floats(c.cap, s) * (size_t) c.n_q * 4;
-        ck(cudaMemset(scratch, 0xFF, scratch_bytes), "scratch NaN refill");
-        k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, 1, nullptr);
-        for (int v2 = 0; v2 < 2; ++v2) {
-            ck(cudaMemset(attn_new, 0x7F, n * 4), "attn_new refill");
-            k::qsa_decode_attn_merge_only(steps, c.cap, s, scratch, attn_new, c.n_q, v2, nullptr);
-            ck(cudaDeviceSynchronize(), "daily chunk sync");
-            ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "daily chunk output");
-            if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
-                std::printf("FAIL Daily chunk kernel + %s differs from upstream reference\n",
-                            v2 ? "attn_merge_v2_kernel" : "attn_merge_kernel");
-                daily_same = false;
+        for (int dk = 1; dk <= 2; ++dk) {
+            ck(cudaMemset(scratch, 0xFF, scratch_bytes), "scratch NaN refill");
+            k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, dk, nullptr);
+            for (int v2 = 0; v2 < 2; ++v2) {
+                ck(cudaMemset(attn_new, 0x7F, n * 4), "attn_new refill");
+                k::qsa_decode_attn_merge_only(steps, c.cap, s, scratch, attn_new, c.n_q, v2, nullptr);
+                ck(cudaDeviceSynchronize(), "daily chunk sync");
+                ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "daily chunk output");
+                if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
+                    std::printf("FAIL Daily chunk kernel %d + %s differs from upstream reference\n", dk,
+                                v2 ? "attn_merge_v2_kernel" : "attn_merge_kernel");
+                    daily_same = false;
+                }
             }
         }
         return same && nan == 0 && entry_same && daily_same;
     }
 };
 
-void bench(Harness& hx, std::mt19937& rng) {
+void bench(Harness& hx, std::mt19937& rng, int chunk) {   // chunk: the B arm's chunk kernel (1, or 2: STRATA_ATTN_NC=4)
     std::printf("\n--bench: CUDA events over 200 calls per arm, each arm warmed outside timing, same buffers.\n"
                 "chunks BAB: B1(Daily chunk) -> A(upstream chunk) -> B2(Daily chunk); merges on hot partials:\n"
                 "BAB: B1(v2) -> A(upstream merger) -> B2(v2).\n");
@@ -309,7 +312,7 @@ void bench(Harness& hx, std::mt19937& rng) {
                 ck(cudaDeviceSynchronize(), "bench prepare");
                 double us_ch[3] = {};
                 for (int arm = 0; arm < 3; ++arm) {   // B1 -> A -> B2: Daily, upstream, Daily chunk kernel
-                    const int daily = arm == 1 ? 0 : 1;
+                    const int daily = arm == 1 ? 0 : chunk;
                     auto chunks = [&] {
                         k::qsa_decode_attn_chunks_only(hx.q, hx.pools.view(fmt, hx.table), hx.ids, hx.steps, c.cap,
                                                        hx.s, hx.scratch, n_q, daily, nullptr);
@@ -356,11 +359,13 @@ void bench(Harness& hx, std::mt19937& rng) {
 int main(int argc, char** argv) {
     int device = 0;
     bool do_bench = false;
+    int chunk = 1;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
         else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) chunk = std::atoi(argv[++i]);
         else {
-            std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench]\n");
+            std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench [--chunk 1|2]]\n");
             return 2;
         }
     }
@@ -413,6 +418,6 @@ int main(int argc, char** argv) {
     }
     std::printf("qsa_merge_daily_parity: %lld cases, %lld differ, %lld nonzero output values in all -> %s\n", cases, failed,
                 nonzero_total, failed == 0 && nonzero_total > 0 ? "PASS" : "FAIL");
-    if (do_bench) bench(hx, rng);
+    if (do_bench) bench(hx, rng, chunk);
     return failed == 0 && nonzero_total > 0 ? 0 : 1;
 }

@@ -461,6 +461,143 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
 }
 
+// STRATA_GDN_FOLD (rx9060): gdn_step_norm_multi_kernel for a window's first token group with the layer's pending rows (the
+// previous window's kept rows, stashed by the commit graph) run first, as the commit runs them (gdn_step_commit_body's
+// arithmetic, no outputs), and the state after them written; then the window's rows from there, exactly as that kernel
+// runs them. A copy of it rather than a template flag: that kernel's code stays as it was (a flag moved its registers).
+template <bool ALL_OUT, bool Q>
+__global__ void __launch_bounds__(S * RG) gdn_step_fold_kernel(float* __restrict__ state, const float* __restrict__ hbuf, int C,
+                                                               const float* __restrict__ gate, const float* __restrict__ beta,
+                                                               const float* __restrict__ z, const float* __restrict__ gamma,
+                                                               float eps, float* __restrict__ y, int h_k, int h_v, int T,
+                                                               const int32_t* __restrict__ n_keep, GdnQ81* __restrict__ xq,
+                                                               GdnFold fold) {
+    constexpr int t_out_begin = 0;   // a window's first token group
+    __shared__ float sk[2][S], sq[2][S];
+    __shared__ float red_kv[RG][S];
+    __shared__ float red_o[RG][S];
+    __shared__ float wsum[S / 32];
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;
+    const int rg = threadIdx.y;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = S * h_k;             // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
+    const int value_dim = S * h_v;
+    const int n = ALL_OUT ? T : (n_keep ? *n_keep : T);
+    // the pending rows; every block reads the count before the last one to arrive zeroes it
+    __shared__ int pend;
+    {
+        if (col == 0 && rg == 0) {
+            const int p = *(volatile const int32_t*) fold.n;
+            pend = p;
+            if (p != 0) {
+                __threadfence();
+                if (atomicAdd(fold.arrive, 1u) == gridDim.x - 1) {
+                    *(volatile uint32_t*) fold.arrive = 0u;
+                    *(volatile int32_t*) fold.n = 0;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const int P = pend;
+    auto preload = [&]() {   // the window's first row
+        if (n > 0) {
+            if (rg == 0) sk[0][col] = hbuf[qk + qh * S + col];
+            else if (rg == 1 && (ALL_OUT || 0 >= t_out_begin)) sq[0][col] = hbuf[qh * S + col];
+        }
+    };
+    const float gam = (rg == 0) ? gamma[col] : 0.0f;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];   // (no __ldg: written below)
+    {
+        // the pending rows as the commit runs them (gdn_step_commit_body's arithmetic, no outputs), then the state they
+        // give, written as the commit would (a self-committing window writes after its own row, below)
+        for (int t = 0; t < P; ++t) {
+            const float* ht = fold.h + (size_t) t * C;
+            __syncthreads();
+            if (rg == 0) sk[0][col] = ht[qk + qh * S + col];
+            __syncthreads();
+            const float g = __expf(fold.gate[(size_t) t * h_v + head]);
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[0][rg * RPG + r], kv);
+            red_kv[rg][col] = kv;
+            __syncthreads();
+            const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+            const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * fold.beta[(size_t) t * h_v + head];
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[0][rg * RPG + r] * delta);
+        }
+        if (P > 0) {
+            if (n_keep == nullptr) {
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+            }
+            __syncthreads();   // the last pending row's reads of sk and red_kv, before the window's rows reuse them
+        }
+        preload();
+    }
+    for (int t = 0; t < n; ++t) {
+        const int cur = t & 1, nxt = (t + 1) & 1;
+        const float* ht = hbuf + (size_t) t * C;
+        const bool need_out = ALL_OUT || (t >= t_out_begin);
+        __syncthreads();
+        if (t + 1 < n) {
+            const float* ht_next = ht + C;
+            const bool need_next = ALL_OUT || (t + 1 >= t_out_begin);
+            if (rg == 0) sk[nxt][col] = ht_next[qk + qh * S + col];
+            else if (rg == 1 && need_next) sq[nxt][col] = ht_next[qh * S + col];
+        }
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
+        red_kv[rg][col] = kv;
+        __syncthreads();
+        const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        if (!need_out) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            continue;
+        }
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[cur][rg * RPG + r], o);
+        }
+        red_o[rg][col] = o;
+        __syncthreads();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
+            sq_part = oc * oc;
+        }
+        // every thread takes the shuffles, as the single-token kernel does: inside the `rg == 0` branch hipcc on
+        // gfx1151 gave another rounding for 3% of the outputs (gdn_parity section 5 on Aurora)
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+        __syncthreads();
+        if (rg == 0) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = rsqrtf(ss / (float) S + eps);
+            const float zz = z[(size_t) t * value_dim + head * S + col];
+            const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
+            y[(size_t) t * value_dim + head * S + col] = yv;
+            if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+        }
+    }
+    if (!ALL_OUT && n_keep != nullptr && n > 0) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+}
+
 // S25 (STRATA_GDN_SPLIT=1): the same recurrence with each head's 128 state columns over 4 blocks of 32 columns
 // (128 threads: the same (column, row group) threads, each with the same 32 state rows), so 4x the blocks of
 // gdn_step_norm_multi_kernel - which ran one 512-thread block per head (32 blocks) and read the 2 MB state of a layer
@@ -1318,6 +1455,63 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     return true;
 }
 
+// STRATA_GDN_FOLD: rows [0, *n_keep) of layer blockIdx.z's h / gate / beta to the stash; the count for the next window
+__global__ void gdn_fold_stash_layers_kernel(const float* __restrict__ h, long long h_stride, const float* __restrict__ gate,
+                                             const float* __restrict__ beta, long long gb_stride, int C, int h_v, int n_max,
+                                             const int32_t* __restrict__ n_keep, GdnFold fold) {
+    const int t = blockIdx.y, l = blockIdx.z, n = *n_keep;
+    if (blockIdx.x == 0 && t == 0 && threadIdx.x == 0) fold.n[l] = n;
+    if (t >= n) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long row = (long long) l * n_max + t;
+    if (i < C) fold.h[row * C + i] = h[l * h_stride + (long long) t * C + i];
+    else if (i < C + h_v) fold.gate[row * h_v + (i - C)] = gate[l * gb_stride + (long long) t * h_v + (i - C)];
+    else if (i < C + 2 * h_v) fold.beta[row * h_v + (i - C - h_v)] = beta[l * gb_stride + (long long) t * h_v + (i - C - h_v)];
+}
+
+// STRATA_GDN_FOLD: layer blockIdx.z's pending rows into its state, by the commit's body (gdn_step_commit_layers_kernel's)
+__global__ void __launch_bounds__(32 * RG) gdn_fold_flush_layers_kernel(float* __restrict__ state, long long state_stride,
+                                                                        GdnFold fold, int n_max, int C, int h_k, int h_v) {
+    const long long z = blockIdx.z;
+    const int n = fold.n[z];
+    if (n <= 0) return;
+    gdn_step_commit_body(state + z * state_stride, fold.h + z * n_max * C, C, fold.gate + z * n_max * h_v,
+                         fold.beta + z * n_max * h_v, h_k, h_v, n, blockIdx.x, blockIdx.y);
+}
+
+bool gdn_fold_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                            const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                            int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep,
+                            const GdnFold& fold, void* stream) {
+    static const bool per_layer = [] {   // as gdn_commit_layers: these keep the per-layer (or split) commit
+        const char* sp = std::getenv("STRATA_GDN_SPLIT");
+        const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+        const char* dbg = std::getenv("STRATA_DBG_GDN");
+        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+    }();
+    if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyMaxT || n_keep == nullptr ||
+        h_v <= 0 || h_k <= 0 || h_v % h_k != 0 || !fold.h || !fold.gate || !fold.beta || !fold.n || !fold.arrive)
+        return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
+        state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
+    gdn_fold_stash_layers_kernel<<<dim3((unsigned) ((conv_channels + 2 * h_v + 255) / 256), (unsigned) n_max, (unsigned) n_layers),
+                                   256, 0, st>>>(h, (long long) h_stride, gate, beta, (long long) gb_stride, conv_channels, h_v,
+                                                 n_max, n_keep, fold);
+    check("gdn_fold_commit_layers");
+    return true;
+}
+
+void gdn_fold_flush_layers(float* state, int64_t state_stride, const GdnFold& fold, int conv_channels, int h_k, int h_v,
+                           int n_max, int n_layers, void* stream) {
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_fold_flush_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+        state, (long long) state_stride, fold, n_max, conv_channels, h_k, h_v);
+    cudaMemsetAsync(fold.n, 0, (size_t) n_layers * sizeof(int32_t), st);
+    cudaMemsetAsync(fold.arrive, 0, (size_t) n_layers * sizeof(uint32_t), st);
+    check("gdn_fold_flush_layers");
+}
+
 // BW-DENSE STRATA_SMALL_UNR bit 1: see gdn_ab_body (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
 static int gdn_ab_fast() {
     static int per_dev[64];   // 0 unknown, else bit + 1
@@ -1385,7 +1579,7 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
+                         const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out, const GdnFold* fold) {
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
@@ -1394,6 +1588,27 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         n_tok > (split ? kVerifyMaxT : kVerifyLongT)) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
+    }
+    if (fold != nullptr) {   // STRATA_GDN_FOLD: a window's first token group (outputs from row 0) on the one-block-a-head kernel
+        if (t_out_begin != 0 || !fold->h || !fold->gate || !fold->beta || !fold->n || !fold->arrive) {
+            std::fprintf(stderr, "gdn_step_norm_multi: invalid fold arguments\n");
+            std::exit(1);
+        }
+        const dim3 g1((unsigned) h_v), b1(S, RG);
+        cudaStream_t st = (cudaStream_t) stream;
+        if (n_keep == nullptr) {
+            if (xq) gdn_step_fold_kernel<true, true><<<g1, b1, 0, st>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, xq, *fold);
+            else gdn_step_fold_kernel<true, false><<<g1, b1, 0, st>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, nullptr, *fold);
+        } else {
+            if (xq) gdn_step_fold_kernel<false, true><<<g1, b1, 0, st>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, xq, *fold);
+            else gdn_step_fold_kernel<false, false><<<g1, b1, 0, st>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, nullptr, *fold);
+        }
+        check("gdn_step_norm_multi (fold)");
+        return;
     }
     // S26: the split runs where it is faster (gfx1151 harness, h_v 48: the commit 8-19% per call; a window of 2+ rows
     // 3-13%; one row: no gain, the old kernel stays) - bitwise equal in every case

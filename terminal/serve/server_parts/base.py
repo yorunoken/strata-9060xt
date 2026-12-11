@@ -140,7 +140,8 @@ KEEP_CKPT_KEY = "_strata_keep_ckpt"     # Inkling: a later pass of one request -
 
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# low-effort instruction in place of the xhigh one; "wrap" closes the thinking as a reached thinking budget does (#123),
+# so the model answers and the next prompt is still a prefix the engine holds (reasoning_loop_seen).  All off by default.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 
 
@@ -187,6 +188,100 @@ def reasoning_repeat_coverage(text):
         if counts[grams[i]] >= 3:
             covered.update(range(i, i + width))
     return len(covered) / (len(words) - start)
+
+
+LOOP_LINE_WINDOW = 100           # "wrap": this many prose lines in a row ...
+LOOP_LINE_DISTINCT = 25          # ... with fewer distinct lines than this are a loop
+LOOP_CODE_LINE = re.compile(r"[{}();=<>`\[\]]|^[-*]\s|://")   # a line that reads as code, a list item or a link
+
+
+def reasoning_prose(text):
+    """The reasoning's prose lines, stripped: no fenced code, no line that reads as code (LOOP_CODE_LINE), no blank line."""
+    lines, fence = [], False
+    for line in text.split("\n"):
+        s = line.strip()
+        if s.startswith("```"):
+            fence = not fence
+        elif s and not fence and not LOOP_CODE_LINE.search(s):
+            lines.append(s)
+    return lines
+
+
+def reasoning_loop_seen(text):
+    """#728 "wrap": (does the reasoning loop, the passage coverage of its prose).  Judged on the prose only: a model that
+    drafts the same code several times is working.  On Qwen4-35B-A3B's 1,486 pi thinking turns (2026-12) the passage rule
+    on all of the text fired on 14 code drafts; on the prose it fired on loops only.  The line rule catches short
+    decisions said over and over ("OK.", "Executing.", "Let me run it."), which the 12-word passages see late."""
+    lines = reasoning_prose(text)
+    coverage = reasoning_repeat_coverage("\n".join(lines))
+    tail = lines[-LOOP_LINE_WINDOW:]
+    return coverage >= LOOP_COVERAGE or (len(tail) == LOOP_LINE_WINDOW and len(set(tail)) < LOOP_LINE_DISTINCT), coverage
+
+
+def _common_prefix(a, b) -> int:
+    """Length of the common prefix of two sequences of one type (lists, arrays, bytes), compared by slices."""
+    n = min(len(a), len(b))
+    lo, step = 0, 4096
+    while lo < n:
+        hi = min(n, lo + step)
+        if a[lo:hi] != b[lo:hi]:
+            while lo < hi and a[lo] == b[lo]:
+                lo += 1
+            return lo
+        lo, step = hi, step * 2
+    return n
+
+
+def held_prefix(tok, ids, streams):
+    """`ids` (a prompt's canonical encoding) with as much of a held stream as spells the same text, as that stream's own
+    ids.  A stream is what the engine ran for a recent request: its prompt and the ids it generated (array('i')).  The
+    model sometimes samples a split the tokenizer never writes ('!' ':' where it writes '!:'): the next turn's canonical
+    prompt then leaves the held stream at that token, and the engine can only go back to the turn's start, so the whole
+    reply is read again (Qwen4 at 180k, 2026-12-09: 5 of 12 xhigh replies, 8.8k tokens in 14.7 s).  The splice ends where
+    the texts part, at a token boundary both encodings share, so what follows (the next turn) stays canonical.  Returns
+    `ids` itself when no stream reaches further."""
+    if not streams or not hasattr(tok, "token_bytes"):
+        return ids
+    from array import array
+    from bisect import bisect_right
+    from itertools import accumulate
+    canon = array("i", ids)
+    best, best_held = ids, 0
+    for s in reversed(streams):
+        c = _common_prefix(canon, s)
+        if c >= len(s):
+            continue                                    # the canonical ids already hold all of it
+        pieces = [tok.token_bytes(i) for i in s[c:]]    # the held stream's bytes from where the ids part
+        ends = array("q", accumulate(map(len, pieces), initial=0))
+        held = b"".join(pieces)
+        cut, pos, j, mine = {0: c}, 0, c, []            # the canonical ids' bytes and boundaries over the same span
+        while j < len(canon) and pos <= len(held):
+            b = tok.token_bytes(canon[j])
+            mine.append(b)
+            pos += len(b)
+            j += 1
+            cut[pos] = j
+        k = bisect_right(ends, _common_prefix(b"".join(mine), held)) - 1   # held tokens wholly inside the same text
+        while k > 0 and ends[k] not in cut:
+            k -= 1
+        if k > 0 and c + k > best_held:
+            best, best_held = list(s[:c + k]) + list(canon[cut[ends[k]]:]), c + k
+    return best
+
+
+def plain_prose_ids(tok, ids, stop_ids=()) -> bool:
+    """Whether `ids` are ordinary text a thinking can take as it is: whole UTF-8 characters, no special or stop token
+    and no "<" (the start of a tag the parser would hold back)."""
+    if not hasattr(tok, "token_bytes"):
+        return False
+    types = getattr(tok, "token_types", None) or ()
+    if any(t in stop_ids or (t < len(types) and types[t] in (3, 4)) for t in ids):
+        return False
+    try:
+        text = b"".join(tok.token_bytes(t) for t in ids).decode("utf-8")
+    except (UnicodeDecodeError, IndexError):
+        return False
+    return "<" not in text
 
 
 def focused_recovery_prompt(tok, ids, generated):

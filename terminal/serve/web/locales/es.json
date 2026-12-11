@@ -83,6 +83,8 @@
   "drawer.short": "Ajustes",
   "drawer.showThinking": "Mostrar el razonamiento",
   "drawer.showThinkingNote": "desplegado mientras se escribe",
+  "drawer.system": "Prompt del sistema",
+  "drawer.systemNote": "vacío = ninguno",
   "drawer.temperature": "Temperatura",
   "drawer.temperatureNote": "0 = siempre la palabra más probable (exacto, repetible)",
   "drawer.thinkHigh": "a fondo (predeterminado)",

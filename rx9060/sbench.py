@@ -1,6 +1,6 @@
 """Bench client for Strata's server. Timings come from the engine log's per-request line.
 usage: sbench.py PORT OUT LABEL SUITE...
-suites: cold43 (fixed 43.6k first and warm) | oversize (a chat over the RAM park budget, a side request, its next turn) | cold16 (16k logits) | single16 (one 16384-token GPU chunk) | smoke | vision (VISION=1) | refuse | codexnew (the two newest Codex rollouts as new chats) | deep (DEEP=250000) | kl (klsrv.py first-token logprobs) | edit (whole-file code edits) | patch (the same as apply_patch diffs) | cold (COLD="4096 16384 30000", llama.cpp src/*.cpp as in qwen4-bench) | decode (REPS=2, 320 tokens, thinking off) | think (REPS=2, 1500 tokens, thinking on, default sampling)
+suites: turns (agent turns: short tool results on a 60k chat) | cold43 (fixed 43.6k first and warm) | oversize (a chat over the RAM park budget, a side request, its next turn) | cold16 (16k logits) | single16 (one 16384-token GPU chunk) | smoke | vision (VISION=1) | refuse | codexnew (the two newest Codex rollouts as new chats) | deep (DEEP=250000) | kl (klsrv.py first-token logprobs) | edit (whole-file code edits) | patch (the same as apply_patch diffs) | cold (COLD="4096 16384 30000", llama.cpp src/*.cpp as in qwen4-bench) | decode (REPS=2, 320 tokens, thinking off) | think (REPS=2, 1500 tokens, thinking on, default sampling)
 One JSON line per request goes to OUT/requests.jsonl."""
 import glob, http.client, json, os, re, secrets, subprocess, sys, time
 from pathlib import Path
@@ -283,6 +283,46 @@ def suite_storyn():
     for i in range(int(os.environ.get("STORY_N", 10))):
         chat("story", f"s{i}", None, int(os.environ.get("STORY_MAX", 500)), think=True,
              msgs=[sysm, {"role": "user", "content": f"Write a 2000-token short story about {topics[i % len(topics)]}."}])
+
+
+def suite_turns():
+    """Agent turns, the shape of the user's pi use (2026-12-10 engine.log: 191 of 275 requests read < 1k new tokens, at
+    ~5.3 ms a token through the 3-wide windows up to 64 and ~420 ms + 0.55 ms a token batched above): a TURNS_CTX-token chat
+    (default 60000) read once, then turns that each add a fixed "OK." reply and a tool result of TURNS_SIZES tokens (default
+    "24 48 90 130 200 300 600 1200 2000"), thinking off, greedy, 16 tokens out. The prompt read (prompt_ms) is the
+    measurement. REPS rounds over the sizes (default 3), the chat growing. TURNS_TAG fixes the chat (same tokens in every
+    arm); each turn's first-token top-20 logprobs go to OUT/turns.json (klsrv.py --cmp format)."""
+    src = "".join(open(f, errors="replace").read() for f in sorted(glob.glob("/home/yorunoken/Applications/AI/llama.cpp/src/*.cpp")))
+    pos = int(int(os.environ.get("TURNS_CTX", 60000)) * 3.3)
+    tag = os.environ.get("TURNS_TAG") or secrets.token_hex(8)
+    msgs = [{"role": "system", "content": f"[{tag}] You are a coding agent. Answer in one word."},
+            {"role": "user", "content": src[:pos] + "\n\nRead this code. Reply with OK."}]
+    chat("turns", "prefix", None, 16, msgs=msgs)
+    sizes = [int(x) for x in os.environ.get("TURNS_SIZES", "24 48 90 130 200 300 600 1200 2000").split()]
+    lps = []
+    for rep in range(int(os.environ.get("REPS", 3))):
+        for n in sizes:
+            chunk = src[pos:pos + int(n * 3.3)]
+            pos += len(chunk)
+            msgs += [{"role": "assistant", "content": "OK."},
+                     {"role": "user", "content": f"Tool result:\n{chunk}\n\nReply with OK."}]
+            r = chat("turns", f"t{n}#{rep}", None, 16, msgs=msgs, extra={"logprobs": True, "top_logprobs": 20})
+            lps.append(r.get("_lp") or {})
+    json.dump(lps, open(os.path.join(out, "turns.json"), "w"))
+
+
+def suite_swap():
+    """Two chats in turn, A, B, then A again (bug hunt 2026-12-10, bug 3): A's second turn restores A, parked while B ran.
+    With STRATA_TEST_RESTORE_PIN_FAIL=1 the engine refuses that restore's K/V pin: it must read the prompt from the start,
+    answer, and stay up. Thinking off, greedy, 16 tokens out."""
+    src = "".join(open(f, errors="replace").read() for f in sorted(glob.glob("/home/yorunoken/Applications/AI/llama.cpp/src/*.cpp")))
+    tag = secrets.token_hex(4)
+    a = [{"role": "user", "content": f"[{tag}A]\n{src[:8000]}\n\nWhich programming language is this code in? One word."}]
+    r = chat("swap", "a1", None, 16, msgs=a)
+    chat("swap", "b1", None, 16, msgs=[{"role": "user", "content": f"[{tag}B]\n{src[8000:16000]}\n\nWhat is 2 + 3? A number."}])
+    a += [{"role": "assistant", "content": r["text"]}, {"role": "user", "content": "And what is the capital of France? One word."}]
+    r2 = chat("swap", "a2", None, 16, msgs=a)
+    print("swap answers:", repr(r["text"][:40]), repr(r2["text"][:40]))
 
 
 EDIT_FILES = ["lastrun.py", "prometheus.py", "runconfig.py", "nonblocking_out.py"]

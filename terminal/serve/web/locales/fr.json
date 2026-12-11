@@ -86,6 +86,8 @@
   "drawer.short": "Réglages",
   "drawer.showThinking": "Afficher la réflexion",
   "drawer.showThinkingNote": "déployée pendant la diffusion",
+  "drawer.system": "Prompt système",
+  "drawer.systemNote": "vide = aucun",
   "drawer.temperature": "Température",
   "drawer.temperatureNote": "0 = toujours le mot le plus probable (exact, reproductible)",
   "drawer.thinkHigh": "approfondie (par défaut)",

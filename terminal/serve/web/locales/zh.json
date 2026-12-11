@@ -83,6 +83,8 @@
   "drawer.short": "设置",
   "drawer.showThinking": "显示思考过程",
   "drawer.showThinkingNote": "生成时保持展开",
+  "drawer.system": "系统提示词",
+  "drawer.systemNote": "留空 = 不使用",
   "drawer.temperature": "温度",
   "drawer.temperatureNote": "0 = 总是选概率最高的词 (精确、可重复)",
   "drawer.thinkHigh": "深入 (默认)",

@@ -7,6 +7,28 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(realpath -m "$1"); shift
+cache_args=(--conversation-spill-mib 0)
+engine_args=()
+while (( $# )); do
+    case "$1" in
+        --chat-cache-dir)
+            if [[ -z ${2:-} || $2 == -* ]]; then
+                echo 'qwen4: --chat-cache-dir requires a directory' >&2
+                exit 2
+            fi
+            mkdir -p -m 700 -- "$2"
+            cache_dir=$(realpath -e -- "$2")
+            if [[ ! -w $cache_dir || ! -x $cache_dir ]]; then
+                printf 'qwen4: cannot write to chat cache directory: %s\n' "$cache_dir" >&2
+                exit 1
+            fi
+            cache_args=(--conversation-spill-dir "$cache_dir" --conversation-spill-persist)
+            export STRATA_PARK_OVERSIZE_SPILL=${STRATA_PARK_OVERSIZE_SPILL:-1}
+            shift 2 ;;
+        *) engine_args+=("$1"); shift ;;
+    esac
+done
+set -- "${cache_args[@]}" "${engine_args[@]}"
 mkdir -p "$out"
 # CTRL: a private copy of the installed control 0.1.75.0 with this fork's serve/frontend.py and serve/responses.py
 # (STRATA_HOIST_CHAT_DIR); the installed component stays as shipped.
@@ -29,6 +51,14 @@ if vision == "1":
     cfg["vision"] = {"exe": vis, "mmproj": f"{m}/mmproj-BF16.gguf", "model": trunk, "gpu": False,
                      "max_tokens": 300, "threads": 6}
     args.append("--vision")   # the server adds it anyway, with a warning each time it builds the engine's arguments
+import os
+if os.environ.get("DF2_CONFIG") == "1":   # run-qwen4-strata.sh DRAFTER=dflash2: the server's own route for a pack it does not pin (strata_control/drafting.py
+    # custom_pack: it adds --draft dflash2 --draft-model --draft-fallback none --draft-tap; hand-set --spec / --draft-conf go in user_args, over its defaults)
+    cfg["drafting"] = "dflash2"
+    cfg["dflash2"] = {"pack": os.environ["DF2_PACK"], "family": "qwen4", "tap": "block-input"}
+    cfg["user_args"] = os.environ.get("DF2_USER_ARGS", "").split()
+if os.environ.get("REASONING_LOOP_RECOVERY"):   # the server's #728 loop guard: stop | recover | wrap (the launcher sets wrap)
+    cfg["reasoning_loop_recovery"] = os.environ["REASONING_LOOP_RECOVERY"]
 json.dump(cfg, open(f"{out}/cfg.json", "w"), indent=1)
 PY
 echo "$EXE $*" > "$out/cmd.txt"

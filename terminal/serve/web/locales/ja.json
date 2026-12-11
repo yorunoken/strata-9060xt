@@ -83,6 +83,8 @@
   "drawer.short": "設定",
   "drawer.showThinking": "思考を表示",
   "drawer.showThinkingNote": "生成中は開いた状態にします",
+  "drawer.system": "システムプロンプト",
+  "drawer.systemNote": "空欄 = なし",
   "drawer.temperature": "温度",
   "drawer.temperatureNote": "0 = 常に最も確率の高い単語 (正確で再現可能)",
   "drawer.thinkHigh": "じっくり (既定)",

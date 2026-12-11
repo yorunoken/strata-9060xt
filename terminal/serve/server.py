@@ -35,6 +35,7 @@ import argparse
 import contextlib
 import collections
 import base64
+from array import array
 import hashlib
 import hmac
 import codecs
@@ -121,7 +122,10 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     engine_frozen,
     fit_floor,
     focused_recovery_prompt,
+    held_prefix,
+    plain_prose_ids,
     listen_problem,
+    reasoning_loop_seen,
     reasoning_repeat_coverage,
     rttime_limit_note,
     write_temporary,
@@ -2914,6 +2918,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
+        self.drained = []                # the tokens the engine still wrote after a STOP (the consumer left first): it holds them
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
@@ -3071,6 +3076,8 @@ class StrataEngine:
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
                         break
+                    if line.startswith("T "):
+                        self.drained.append(int(line[2:]))
                     if line.startswith("STAT "):
                         self.stat = ling32_kind.parse_stat(line)
                     if line.startswith("DONE"):
@@ -4722,6 +4729,9 @@ class Service:
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
         self.prompts = None
+        # what the engine ran for the last requests (prompt + generated ids): the next prompt keeps a reply's own ids where
+        # its text is the same (held_prefix), so a split the model sampled does not make the engine read the reply again
+        self.reply_streams = collections.deque(maxlen=6)
         if hasattr(tokenizer, "encode_marked") and hasattr(tokenizer, "max_special_len"):
             from strata_tokenizer import PromptEncoder
             # one kept prompt per conversation the engine's cache can hold (--conversation-cache-slots); the
@@ -6056,6 +6066,7 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        ids = held_prefix(self.tok, ids, list(self.reply_streams))
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -6546,6 +6557,7 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        loop_wrap = False                                        # #728 "wrap": this pass ended on a loop, not the budget
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -6762,8 +6774,15 @@ class Service:
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
-                                    repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                    if repeat_coverage >= LOOP_COVERAGE:
+                                    if self.reasoning_loop_recovery == "wrap":
+                                        # close the thinking at a clean point, as a reached budget does (below)
+                                        looping, repeat_coverage = reasoning_loop_seen(reasoning_text)
+                                        if looping and parser.clean:
+                                            wrap = loop_wrap = True
+                                            break
+                                    else:
+                                        repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                    if self.reasoning_loop_recovery != "wrap" and repeat_coverage >= LOOP_COVERAGE:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
                                             break
@@ -6970,6 +6989,25 @@ class Service:
                         # was generated plus the wrap-up, so the engine continues from the prefix it already holds.
                         # A forced call (tool_choice) is opened the same way: after the wrap-up, or where the
                         # thinking ended, after the blank line the template puts before a call.
+                        if wrap and loop_wrap:
+                            # #728 "wrap": the engine ran on past the cut before the STOP reached it and holds those tokens.  The
+                            # thinking takes them (more of the loop's prose), so the next pass extends what the engine holds; cut
+                            # before them, it reads the whole thinking again (7.2k tokens at 181k, 2026-12-09)
+                            ran_on = list(getattr(self.engine, "drained", None) or ())
+                            if ran_on and plain_prose_ids(self.tok, ran_on, self.stop_ids):
+                                print(f"[strata] the thinking keeps the {len(ran_on)} tokens the engine wrote after the loop's cut",
+                                      flush=True)
+                                for t in ran_on:
+                                    n += 1
+                                    raw_ids.append(t)
+                                    seg.append(t)
+                                    thinking_n += 1
+                                    piece = detok.push(t)
+                                    tail = (tail + piece)[-2:]
+                                    evs = cut(parser.feed(piece))
+                                    self._note(n, evs, st, rate)
+                                    for ev in evs:
+                                        yield "event", ev
                         if wrap:
                             wraps += 1
                             reached, opener = thought, ""
@@ -6983,7 +7021,10 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            if getattr(self, "family", None) == "qwen4":   # its template's form: the next turn reads it back token for token
+                                text = qwen4_dialect.wrap_up(tail) + opener + (force or "")
+                            else:
+                                text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -6993,7 +7034,17 @@ class Service:
                             extra = self.tok.encode(short + (force or ""), parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
-                        if wrap:
+                        if wrap and loop_wrap:          # #728 "wrap": a loop, not the budget, ended the thinking
+                            loop_wrap = False
+                            recovery_count += 1
+                            with self.status_lock:
+                                st["reasoning_recoveries"] = recovery_count
+                            if trace is not None:
+                                trace["reasoning_recoveries"] = recovery_count
+                                trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                            print(f"[strata] the thinking went round in a loop ({thinking_n} tokens): wrapping it up "
+                                  "(reasoning_loop_recovery \"wrap\")", flush=True)
+                        elif wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
@@ -7009,6 +7060,8 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                    if not (emb or hy4_images or inkling_images):
+                        self.reply_streams.append(array("i", prompt + seg))   # what the engine holds now (held_prefix)
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -10429,11 +10482,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true) | "wrap"
     if recovery is True:
         recovery = "recover"
-    if recovery is not False and recovery not in ("stop", "recover"):
-        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
+    if recovery is not False and recovery not in ("stop", "recover", "wrap"):
+        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"wrap\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)

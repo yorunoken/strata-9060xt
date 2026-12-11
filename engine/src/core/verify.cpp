@@ -374,6 +374,8 @@ const bool g_no_batch_kv = env_on("STRATA_NO_BATCH_KV_STEP");   // #783 PR-d: pe
 // Read at the first use, not at program start: the engine sets the Windows gfx1151 parallel-request defaults (arch_defaults.cpp) in main(),
 // after namespace-scope constants are initialised, so a constant here would never see them.
 bool batch_self_commit_on() { static const bool v = env_on("STRATA_BATCH_SELF_COMMIT"); return v; }
+// STRATA_GDN_FOLD=1 (rx9060, opt-in): a decode loop's commit defers the GDN recurrence into the next window (Verifier::commit)
+bool gdn_fold_on() { static const bool v = env_on("STRATA_GDN_FOLD"); return v; }
 #define g_batch_self_commit (batch_self_commit_on())
 // STRATA_QSA_SLOTS=1 (opt-in): in a batch window, a QSA layer's block scores, top-k and attention run as one launch
 // each over the window's rows (up to 8 per launch, each row reading its own slot's indexer keys and K/V) instead of
@@ -680,6 +682,14 @@ const int64_t g_test_stall = [] {
     const char* e = std::getenv("STRATA_TEST_VERIFY_STALL");
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
 }();
+// test hook: STRATA_TEST_VERIFY_FAIL=N - the first PLE read after a launch, from the N-th window on (1-based), fails once
+// as an SSD read error would, with the graph waiting for the rows; run()'s error return must then release the GPU's
+// waits, or the engine cannot end (bug hunt 2026-12-10).  Unset: never.
+const int64_t g_test_fail = [] {
+    const char* e = std::getenv("STRATA_TEST_VERIFY_FAIL");
+    return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
+}();
+std::atomic<bool> g_test_failed{false};
 // The overlapped split's hand-off wait on the GPU is bounded: STRATA_SPLIT_WAIT_MS (default 30000, 0 = no bound).
 // The host's own per-layer wait (20 s, #267) normally ends a stalled window first; this bound is the backstop for
 // a host that is gone (a killed process must not leave a kernel spinning on its card).
@@ -831,6 +841,7 @@ Verifier::~Verifier() {
                 if (e) cudaGraphExecDestroy(e);
 #endif
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    if (commit_fold_exec_) cudaGraphExecDestroy(commit_fold_exec_);
 #ifdef STRATA_WITH_LOOP
     if (bypass_commit_exec_) cudaGraphExecDestroy(bypass_commit_exec_);
 #endif
@@ -1319,6 +1330,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols)));   // 147-verify: 5-8 columns too
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
+        if (gdn_fold_on()) {   // STRATA_GDN_FOLD: the stash of the kept rows (zeroed with the arena: nothing pending)
+            fold_.h = b.take<float>(nG * T * C); fold_.gate = b.take<float>(nG * T * HV); fold_.beta = b.take<float>(nG * T * HV);
+            fold_.n = b.take<int32_t>(nG); fold_.arrive = b.take<uint32_t>(nG);
+        }
         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
@@ -1695,6 +1710,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
+    const bool fold_win = !batch_rec_ && fold_window();   // STRATA_GDN_FOLD (see commit)
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -2372,8 +2388,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                             (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
                     }
                 } else
-                gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                {
+                    // STRATA_GDN_FOLD: the first token group runs the layer's pending rows first (none pending: a no-op)
+                    strata::kernels::GdnFold lf = fold_;
+                    if (fold_win && tb == 0) {
+                        lf.h += (size_t) gi * MT * C; lf.gate += (size_t) gi * MT * HV; lf.beta += (size_t) gi * MT * HV;
+                        lf.n += gi; lf.arrive += gi;
+                    }
+                    gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                        (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr,
+                                        fold_win && tb == 0 ? &lf : nullptr);
+                }
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
@@ -4077,7 +4102,36 @@ bool Verifier::capture(int T, std::string& err) {
 }
 
 bool Verifier::capture_commit(std::string& err) {
-    if (commit_exec_ != nullptr) return true;
+    if (commit_exec_ == nullptr && !capture_commit_graph(false, commit_exec_, err)) return false;
+    // STRATA_GDN_FOLD: the second graph, used by commit(n, err, true)
+    if (commit_fold_exec_ == nullptr && fold_window() && max_t_ <= strata::kernels::kVerifyMaxT &&
+        !capture_commit_graph(true, commit_fold_exec_, err)) return false;
+    return true;
+}
+
+bool Verifier::fold_window() const {
+#ifdef STRATA_WITH_LOOP
+    if (strata::kernels::loop_adapter().loaded()) return false;
+#endif
+    // one stage holding layer 0 on, one slot: the stash is this verifier's and the session's state is its alone
+    return fold_.h != nullptr && !fold_off_ && lb_ == 0 && next_ == nullptr && !g_megakernel();
+}
+
+bool Verifier::fold_flush(std::string& err) {
+    if (!fold_live_) return true;
+    fold_live_ = false;
+    const ModelGeometry& g = *g_;
+    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    strata::kernels::gdn_fold_flush_layers(ss_->gdn_state + (size_t) (0 - ss_->gdn_ord0) * gdn_floats, (int64_t) gdn_floats, fold_,
+                                           (int) g.ssm_conv_channels, (int) g.ssm_k_heads, (int) g.ssm_v_heads, (int) max_t_,
+                                           (int) fold_layers_, cs_);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { err = std::string("verify: the GDN fold flush: ") + cudaGetErrorString(e); return false; }
+    return true;
+}
+
+bool Verifier::capture_commit_graph(bool fold, cudaGraphExec_t& exec, std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -4091,7 +4145,7 @@ bool Verifier::capture_commit(std::string& err) {
         err = "verify: begin commit capture failed";
         return false;
     }
-    bool ok = true;
+    bool ok = true, fold_refused = false;
     try {
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
@@ -4122,7 +4176,15 @@ bool Verifier::capture_commit(std::string& err) {
                     norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
                 }
             if (!norms_ok) ok = false;
-            else if (n_gdn > 0)
+            else if (n_gdn > 0 && fold) {   // STRATA_GDN_FOLD: the conv histories, then the kept rows to the stash
+                gdn_batched = gdn_fold_commit_layers(
+                    ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
+                    MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
+                    beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
+                    (int) n_gdn, commit_, fold_, cs_);
+                fold_layers_ = n_gdn;
+            } else if (n_gdn > 0)
                 gdn_batched = gdn_commit_layers(
                     ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
                     (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
@@ -4130,6 +4192,7 @@ bool Verifier::capture_commit(std::string& err) {
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
                     (int) n_gdn, commit_, cs_);
         }
+        if (fold && ok && !gdn_batched) { fold_refused = true; ok = false; }   // no batched commit here: no fold either
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
 #ifdef STRATA_WITH_LOOP
@@ -4254,6 +4317,12 @@ bool Verifier::capture_commit(std::string& err) {
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
         if (graph) cudaGraphDestroy(graph);
+        if (fold_refused) {   // STRATA_GDN_FOLD where the batched commit is off: the plain commit only
+            (void) cudaGetLastError();
+            fold_off_ = true;
+            std::fprintf(stderr, "strata verify: STRATA_GDN_FOLD=1 is off here (the batched GDN commit is not used)\n");
+            return true;
+        }
         return false;
     }
     if (ce != cudaSuccess) {
@@ -4263,8 +4332,11 @@ bool Verifier::capture_commit(std::string& err) {
     }
     // (through the same path as the window graphs: on a full card it frees older batch layouts and retries, and the error
     // it reports is the instantiate's own)
-    const bool made = instantiate_evicting(commit_exec_, graph, {}, "verify: commit instantiate: ", err, 0);
+    const bool made = instantiate_evicting(exec, graph, {}, "verify: commit instantiate: ", err, 0);
     cudaGraphDestroy(graph);
+    if (made && fold)
+        std::fprintf(stderr, "strata verify: STRATA_GDN_FOLD=1: the decode commits leave %lld GDN layers' kept rows to the next window\n",
+                     (long long) fold_layers_);
     return made;
 }
 
@@ -4451,6 +4523,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    fold_live_ = false;   // STRATA_GDN_FOLD: the window's first GDN steps run the pending rows
     (void) cudaStreamQuery(cs_);
     prelaunched_ = T;
     return true;
@@ -4699,6 +4772,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+        fold_live_ = false;   // STRATA_GDN_FOLD: the window's first GDN steps run the pending rows
 #if defined(STRATA_VERIFY_HGL)
         (void) launch_o->query();
 #else
@@ -4706,6 +4780,28 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
         VDBG("launched\n");
     }
+    // #267: an error between the launch and the last flag the host raises (a failed PLE read, an exception from the CPU
+    // experts) returns with the graph waiting on a flag nobody will raise.  The caller then ends the engine, and
+    // ~Verifier's stream sync (or a free before it) would wait for that kernel for ever, out of the watchdogs' reach
+    // (~Verifier leaves g_live first).  So such a return releases the waits; the end of the flag loop disarms this.
+    struct WaitsGuard {
+        Verifier* v;
+        bool armed = true;
+        ~WaitsGuard() {
+            if (!armed || v->released_.load()) return;
+            const bool drained = v->release_gpu_waits(5000);
+            std::fprintf(stderr, "strata verify: the window ended in an error after its launch; its GPU waits were released%s\n",
+                         drained ? "" : ", but the GPU did not finish within 5 s");
+        }
+    } waits_guard{this};
+    // the PLE rows of a launched window (STRATA_TEST_VERIFY_FAIL: the read fails once, as an SSD read error would)
+    const auto gather_ple_rows = [&] {
+        if (g_test_fail > 0 && windows + 1 >= g_test_fail && !g_test_failed.exchange(true)) {
+            err = "verify: the PLE rows could not be read (test: STRATA_TEST_VERIFY_FAIL)";
+            return false;
+        }
+        return ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err);
+    };
     // The overlapped split: the next stage's window is staged and launched on a helper thread while this thread
     // serves this stage's layers; its graph waits on the GPU for this stage's hand-off flag.  The guard joins the
     // helper on every return, and on an early return (an error after the launch) releases the next stage's GPU
@@ -4747,7 +4843,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!gather_ple_rows()) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             *flag = 1;
@@ -4884,7 +4980,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!gather_ple_rows()) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
@@ -4896,6 +4992,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
+    waits_guard.armed = false;   // every flag of the window is up (but the one STRATA_TEST_VERIFY_STALL withholds)
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
     if (chain) {
         // The overlapped split: no host sync between the stages.  The next stage's GPU starts on this stage's flag;
@@ -5341,7 +5438,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
 namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
 
-bool Verifier::commit(int n_keep, std::string& err) {
+bool Verifier::commit(int n_keep, std::string& err, bool fold) {
 #if defined(STRATA_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
 #endif
@@ -5375,10 +5472,14 @@ bool Verifier::commit(int n_keep, std::string& err) {
                 std::fprintf(stderr, "strata verify: commit graph %.3f ms GPU on average over %lld commits\n", ct.ms / (double) ct.n,
                              (long long) ct.n);
         }
+        // STRATA_GDN_FOLD: rows a fold commit left that no window ran go into the state first (not expected: a guard)
+        if (!fold_flush(err)) return false;
+        const bool use_fold = fold && commit_fold_exec_ != nullptr && fold_window();
         if (ct.on) cudaEventRecord(ct.b, cs_);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
+        const cudaError_t le = cudaGraphLaunch(use_fold ? commit_fold_exec_ : commit_exec_, cs_);
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+        fold_live_ = use_fold;
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
@@ -5423,6 +5524,13 @@ bool Verifier::wait_commit(std::string& err) {
     (void) err;
     return true;
 #endif
+    if (fold_live_) {   // STRATA_GDN_FOLD: whoever reads the session next sees the committed GDN states
+        const OnDevice on_device(device_);
+        if (!fold_flush(err)) return false;
+        commit_pending_ = false;
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+    }
     if (commit_pending_) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
@@ -5438,6 +5546,11 @@ bool Verifier::wait_commit(std::string& err) {
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
+    if (fold_live_ && (!fold_flush(err) || cudaStreamSynchronize(cs_) != cudaSuccess)) {   // STRATA_GDN_FOLD: one slot only
+        if (err.empty()) err = "verify: the GDN fold flush failed";
+        return false;
+    }
+    fold_off_ = true;
     if (slots.empty()) {
         err = "verify: init_slots needs at least one session";
         return false;
@@ -6863,8 +6976,12 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    fold_live_ = false;   // STRATA_GDN_FOLD: the window's first GDN steps run the pending rows
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
-    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
+    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) {   // the launched graph waits on flags: release them (#267)
+        err = "verify: event record failed" + released_note(release_gpu_waits(5000));
+        return false;
+    }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
@@ -6896,7 +7013,10 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     auto gather_ple = [&]() -> bool {
         if (!fl_ple_) return true;
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) {
+            err += released_note(release_gpu_waits(5000));   // the launched graph waits for these rows (#267)
+            return false;
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         ms_host += ms_since(tp);
@@ -6919,7 +7039,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
                 (void) cudaStreamQuery(cs_);
             }
             if (now - fl_since_ms_ > 20000.0) {
-                err = "verify: autonomous window timed out";
+                err = "verify: autonomous window timed out" + released_note(release_gpu_waits(5000));
                 return -1;
             }
             return 0;
@@ -7051,6 +7171,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!fold_flush(err)) return false;   // STRATA_GDN_FOLD (not expected here: a guard)
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }

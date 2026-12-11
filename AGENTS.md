@@ -81,6 +81,12 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
   through for weeks. See [CONTRIBUTING.md](.github/CONTRIBUTING.md#run-the-whole-check-before-you-merge) for the Windows and macOS side.
 - Keep the docs' style: plain words, short sentences, written for non-technical users first. Give measured numbers
   with what they were measured on. Make no claim without a measurement.
+- **This fork (rx9060): bump the engine's fork revision with every engine change.** It is `kForkRev` in
+  `engine/src/program/generate.cpp` (`rx9060.1`, then `rx9060.2`, ...), in the same change. The engine checks it before it
+  reads a saved conversation back: session files, and the chats `--conversation-spill-persist` keeps on the SSD across
+  restarts when explicitly enabled. The RX 9060 XT launcher uses RAM by default. Pass `--chat-cache-dir DIR` to keep cached conversations on that drive. `STRATA_VERSION` stays the same across this fork's builds, so without the
+  bump a new build could restore chats an older build wrote in another layout. Do not change `STRATA_VERSION` for this:
+  setup and the server read it. A bump drops the saved chats once, at the new build's first start.
 
 ## Contributing a change or report
 
