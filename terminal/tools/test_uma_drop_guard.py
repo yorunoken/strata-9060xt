@@ -38,7 +38,9 @@ class UmaDropGuard(unittest.TestCase):
 
     def test_call_and_line_inside_the_guard(self):
         first, last = guarded_span(self.lines)
-        for needle in ("drop_cached_pages(", "holds every expert, so the", "getenv(\"STRATA_UMA_DROP_PAGES\")"):
+        # The HIP cold-trim option also uses this helper, under its own guard.
+        self.assertIn("drop_cached_pages(", "\n".join(self.lines[first + 1:last]))
+        for needle in ("holds every expert, so the", "getenv(\"STRATA_UMA_DROP_PAGES\")"):
             at = [i for i, l in enumerate(self.lines) if needle in l]
             self.assertTrue(at, needle)
             for i in at:

@@ -84,13 +84,7 @@
 #   19.21 / 18.98 -> 18.41 / 18.32 ms a window (GPU 14.28 / 13.91 -> 13.58 / 13.59), 84.8 / 89.3 -> 92.6 / 91.7 t/s.
 #   First-token KL of either switch, both, the new binary alone and the old launcher run twice: 0.0067-0.0073 (the same
 #   floor, top-1 23-24/24); needles 3/3 at 105.5k.
-# EXE: a frozen build (build-q4opt/strata.refill since 12-09 ~03:50 = strata.persist + STRATA_REFILL_AHEAD, kForkRev
-# rx9060.2, see below; strata.persist since 12-09 = strata.fix + the optional shutdown snapshot;
-# strata.fix since 12-08 evening = strata.spill + upstream v0.2.29's fixes #7648 (a borrow whose
-# donor is gone prefills instead of ending the engine) and #8275 (a STOP right after a request is not lost);
-# strata.topk = strata.iqd's tree + the int8 dense, W11_V2 and TOPK_SPLIT_HIP switches,
-# all off unless set; strata.iqd = strata.root + STRATA_PF_FUSED_IQD; strata.root = strata.rows +
-# STRATA_CACHE_ROOT_SYSTEM), so a rebuild of build-q4opt/strata does not change what qwen4 runs.
+# EXE defaults to the gfx1200 binary built in this checkout.
 # New Codex desktop chats: STRATA_CACHE_ROOT_SYSTEM=1 (engine) makes the root checkpoint cover the client's system prompt,
 # not only Qwen4's own opening turn (effort + tools: 7,242 tokens, all a new chat reused), and STRATA_HOIST_CHAT_DIR=1
 # (server, serve/frontend.py) keeps each chat's folder out of that block ($CHAT_DIR, said in a note after it).
@@ -156,7 +150,7 @@ export STRATA_REQUEST_LINES=${STRATA_REQUEST_LINES-1} PORT=${PORT:-8080} FOREGRO
 #   16.88 stories (batch 120 round 2: -1.2% / -1.7%); chat median 125.7 -> 127.4 t/s. STRATA_GR_V13=0: as before.
 # Opt-in, not on: STRATA_GDN_FOLD=1 (the decode commit's GDN recurrence run by the next window; bitwise, 152/152 parity):
 #   no faster in the engine (batch 120: draft -0.4 ms, verify +0.5..0.75 ms; chat +0.24 ms a window, stories equal).
-export EXE=${EXE:-$here/../build-q4opt/strata.rx16} PROFILE=${PROFILE:-$M/expert-profile-trace.bin}
+export EXE=${EXE:-$here/../build-q4opt/strata} PROFILE=${PROFILE:-$M/expert-profile-trace.bin}
 export STRATA_GR_V13=${STRATA_GR_V13-1}
 export STRATA_VERIFY_DEVICE_HITS=${STRATA_VERIFY_DEVICE_HITS:-1} STRATA_MMVQ_ROWS1_MAX=${STRATA_MMVQ_ROWS1_MAX:-2048} \
     STRATA_LFUSE=${STRATA_LFUSE:-1} STRATA_ATTN_LANECELL=${STRATA_ATTN_LANECELL:-0} STRATA_FORCE_AVX2=${STRATA_FORCE_AVX2:-1} \

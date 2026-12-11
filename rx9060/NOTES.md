@@ -998,7 +998,7 @@ Path: ChatGPT desktop (Codex app-server) -> opencodex proxy (127.0.0.1:10100, ~/
   host locks and the 512 MiB cap are on the do-not-retry list above. The completed individual switches matched
   16k first logits byte for byte and passed deep 3/3. Batch 80 combined ROCm + layer-ahead: off/on/off 37.84/11.76/15.03 s;
   final on arm stopped mid-run, void. Combined deep and the separate cold single-chunk 16k checks were not run.
-  Launcher untouched. [Report and per-arm measurements](../.reports/rx9060-cold-REPORT.md).
+  Launcher untouched. The local report and per-arm measurements are in `.reports/rx9060-cold-REPORT.md`.
 
 - Launcher (2026-12-07 evening): HSA_USERPTR_FOR_PAGED_MEM=0 added per .reports/rx9060-cold-REPORT.md (cold 43.6k median
   13.05 -> 12.36 s, driver pauses mostly gone, logits byte-identical). Check l-userptr-vis: ready 8 s, smoke OK,
