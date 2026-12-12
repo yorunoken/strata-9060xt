@@ -2780,6 +2780,15 @@ __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, ex
     return h;
 }
 
+#if defined(STRATA_RX9060_Q4) && STRATA_PA_WMMA
+// The low byte of each half is x + 128. The exponent makes its value 1024 + x + 128.
+// Subtracting 1152 gives the exact signed byte, including -128 and +0.
+using PaPair = _Float16 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ PaPair pa_pair(uint32_t x) {
+    return __builtin_bit_cast(PaPair, (x & 0x00ff00ffu) ^ 0x64806480u) - PaPair{1152, 1152};
+}
+#endif
+
 // SPLIT = true (default): q and p carried as FP16 hi + lo pairs (two WMMAs each: FP32-level). S23 (opt-in
 // STRATA_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention as the
 // usual flash-attention kernels), quality-gated
@@ -2800,10 +2809,12 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                                                                    uint16_t* __restrict__ o16, int64_t ld16) {
 #if STRATA_PA_WMMA
     __shared__ SmemWT<TR ? G : 16, TR >= 2 ? 72 : WVS> S;
+    // TR=3 is restricted to the q4_lite page layout at dispatch.
+    if constexpr (TR == 3) { page_size = 4; n_kv_heads = 2; }
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (!GATE) attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -2883,6 +2894,20 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const long long rr = __shfl(row, nt * 16 + col);
+#if defined(STRATA_RX9060_Q4)
+            if constexpr (TR == 3) {
+                // One full-width address per key row. Keep arbitrary physical page indices.
+                const uint2* base = reinterpret_cast<const uint2*>(p.k_q + (rr >= 0 ? rr : 0) * HD + dim0 + PA_KOFF(half));
+                d.ksc[nt] = 0.0f;
+                if (rr >= 0) d.ksc[nt] = __half2float(__ushort_as_half(__ldg(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const uint2 v = rr >= 0 ? __ldg(base + 2 * kk) : make_uint2(0, 0);
+                    d.kx[nt][kk][0] = v.x; d.kx[nt][kk][1] = v.y;
+                }
+                continue;
+            }
+#endif
             d.ksc[nt] = 0.0f;
             if (rr >= 0) d.ksc[nt] = __half2float(__ushort_as_half(__ldg(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
 #pragma unroll
@@ -2924,7 +2949,19 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             wf8 s = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
-                const wh8 b = i8_to_h(cd.kx[nt][kk]);
+                wh8 b;
+#if defined(STRATA_RX9060_Q4)
+                if constexpr (TR == 3) {
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const uint32_t x = cd.kx[nt][kk][i];
+                        const PaPair lo = pa_pair(__builtin_amdgcn_perm(x, x, 0x00010000u));
+                        const PaPair hi = pa_pair(__builtin_amdgcn_perm(x, x, 0x00030002u));
+                        b[4 * i] = lo[0]; b[4 * i + 1] = lo[1]; b[4 * i + 2] = hi[0]; b[4 * i + 3] = hi[1];
+                    }
+                } else
+#endif
+                    b = i8_to_h(cd.kx[nt][kk]);
                 s = wmma_f16(qh[kk], b, s);
                 if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
             }
@@ -2989,6 +3026,27 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                     ah[i] = hi;
                     al[i] = (_Float16) (pv - (float) hi);
                 }
+#if defined(STRATA_RX9060_Q4)
+                if constexpr (TR == 3) {
+                    // The four B fragments take adjacent dimensions, so one LDS dword
+                    // per cell supplies all four. Only the output column order changes.
+                    uint32_t v[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        v[i] = *reinterpret_cast<const uint32_t*>(&S.v[warp][cb + i][4 * col]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        wh8 b;
+#pragma unroll
+                        for (int i = 0; i < 8; i += 2) {
+                            const PaPair pair = pa_pair(__builtin_amdgcn_perm(v[i + 1], v[i], 0x00040000u + j * 0x10001u));
+                            b[i] = pair[0]; b[i + 1] = pair[1];
+                        }
+                        tmp[j] = wmma_f16(ah, b, tmp[j]);
+                        if constexpr (SPLIT) tmp[j] = wmma_f16(al, b, tmp[j]);
+                    }
+                } else
+#endif
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int d = j * 16 + col;
@@ -3040,7 +3098,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             const int row = PA_ROW(i, half);
             if (row < G) {
                 if constexpr (GATE) {
-                    const int h = kvh * G + row, d = dim0 + j * 16 + col;
+                    const int h = kvh * G + row, d = dim0 + (TR == 3 ? 4 * col + j : j * 16 + col);
                     const float a = acc[j][i] * inv[i];
                     o16[(size_t) qi * ld16 + (size_t) h * HD + d] =
                         __half_as_ushort(__float2half_rn(a * (1.0f / (1.0f + expf(-qf[(size_t) qi * n_head * 2 * HD + (size_t) h * 2 * HD + HD + d])))));
@@ -3167,6 +3225,17 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
     static const int trim = [] { const char* e = std::getenv("STRATA_PA_TRIM"); return e != nullptr && e[0] != '\0' ? std::atoi(e) : PA_TRIM_DEFAULT; }();
     static const bool rpf = [] { const char* e = std::getenv("STRATA_PA_RPF"); return !(e != nullptr && e[0] == '0'); }();
 #define STRATA_PA_L(R, T) prompt_attn_wmma_kernel<SPLIT, GATE, R, T><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
+#if defined(STRATA_RX9060_Q4)
+    if constexpr (SPLIT && GATE) {
+        const char* packed = std::getenv("STRATA_PF_PA_PACK");
+        if (page_size == 4 && n_kv_heads == 2 && trim >= 2 && rpf && packed && std::strcmp(packed, "1") == 0) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) std::fprintf(stderr, "strata prefill: STRATA_PF_PA_PACK on (four adjacent V columns)\n");
+            STRATA_PA_L(true, 3);
+            return;
+        }
+    }
+#endif
     if (trim >= 2) { if (rpf) STRATA_PA_L(true, 2); else STRATA_PA_L(false, 2); }
     else if (trim == 1) { if (rpf) STRATA_PA_L(true, 1); else STRATA_PA_L(false, 1); }
     else { if (rpf) STRATA_PA_L(true, 0); else STRATA_PA_L(false, 0); }
