@@ -86,6 +86,13 @@ public:
               void* stream, std::string& err, void* borrow = nullptr, uint64_t borrow_bytes = 0,
               bool borrow_spill = false);
 
+    /// Puts experts back into the slots a prompt borrowed (STRATA_REFILL_RING), through this path's copy threads and their
+    /// pinned ring: the host copies of the next ones run while the card takes the last, each into a buffer that is still in
+    /// the CPU's cache.  `slots[i]` gets expert `pairs[i]` (layer, expert).  Every earlier use of the slots has ended when
+    /// the first copy starts, every copy has landed on return.  The bytes are the ones fill_slot_queued writes.
+    bool refill_slots(core::ExpertCache& cache, const std::vector<std::pair<int32_t, int32_t>>& pairs,
+                      const std::vector<int32_t>& slots, std::string& err);
+
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor

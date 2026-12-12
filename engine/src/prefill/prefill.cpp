@@ -2831,7 +2831,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             const int want = bv ? std::atoi(bv) : files ? 8 : 1;
             m.stager->batch = std::clamp(want, 1, Stager::kMaxBatch);
         }
-        if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
+        if (!m.stager->init((size_t) MAXBLOB() + 512, threads)) ok = false;   // + the zeros fill_slot_staged puts behind a blob
         m.stager->batch = std::min(m.stager->batch, m.stager->kRing);
     }
     pf_mark("init: stager ring (pinned host buffers)", tr_last, (uint64_t) m.stager->kRing * (uint64_t) MAXBLOB());
@@ -3259,6 +3259,47 @@ bool Prefill::carve(size_t T, void* alloc) {
                      hcr ? " STRATA_PF_HC_REGION on (the hyper-connection read's scratch is in the shared region);" : "");
     }
     return ok;
+}
+
+bool Prefill::refill_slots(core::ExpertCache& cache, const std::vector<std::pair<int32_t, int32_t>>& pairs,
+                           const std::vector<int32_t>& slots, std::string& err) {
+    Impl& m = *impl_;
+    if (pairs.size() != slots.size() || !m.stager || !m.src || pairs.size() > 0xffff) {
+        err = "prefill: the refill has no copy threads, no expert source or too many slots";
+        return false;
+    }
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    std::vector<Stager::Job> js;
+    js.reserve(pairs.size());
+    for (const auto& [l, e] : pairs) {
+#if defined(STRATA_HAVE_Q4S)
+        const size_t bytes = (size_t) lay.blob_bytes(l, e);
+#else
+        const size_t bytes = (size_t) lay.blob_bytes(l);
+#endif
+        if (m.src->transient(l, e)) {
+            js.push_back({nullptr, bytes, m.src, l, e});
+        } else {
+            const uint8_t* b = m.src->blob_stable(l, e);
+            if (!b) { err = "prefill: expert source has no blob"; return false; }
+            js.push_back({b, bytes});
+        }
+    }
+    const std::vector<Stager::Job> job = js;
+    // the slots were this path's buffers: nothing may still read them (the legacy stream's copies ordered that by themselves)
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "prefill: the prompt's work before the refill failed"; return false; }
+    m.stager->start(std::move(js));
+    struct Done {
+        Stager* st;
+        ~Done() { st->finish(); }
+    } done{m.stager.get()};
+    for (size_t i = 0; i < job.size(); ++i) {
+        auto* staged = const_cast<uint8_t*>(m.stager->wait((int) i));   // the ring's buffer: ours until issued_one
+        if (!cache.fill_slot_staged(slots[i], staged, (int64_t) job[i].bytes, m.copy, err)) return false;
+        m.stager->issued_one((int) i, m.copy);
+    }
+    if (cudaStreamSynchronize(m.copy) != cudaSuccess) { err = "prefill: the refill's copies failed"; return false; }
+    return true;
 }
 
 bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail) {

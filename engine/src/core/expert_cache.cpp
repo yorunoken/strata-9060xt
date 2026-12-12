@@ -958,6 +958,25 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     return true;
 }
 
+bool ExpertCache::fill_slot_staged(int32_t slot, uint8_t* staged, int64_t bytes, void* stream, std::string& err) {
+    if (sealed_) sealed_write("fill_slot_staged", slot);
+    uint8_t* dst = device_slot(slot);
+    const size_t cap = slot_capacity(slot);
+    if (dst == nullptr || staged == nullptr || bytes <= 0 || (size_t) bytes > cap) {
+        err = "ExpertCache::fill_slot_staged: no such slot, no buffer, or a blob larger than the slot";
+        return false;
+    }
+    const size_t tail = std::min<size_t>(512, cap - (size_t) bytes);   // as fill_slot_queued's memset
+    std::memset(staged + bytes, 0, tail);
+    const cudaError_t e = cudaMemcpyAsync(dst, staged, (size_t) bytes + tail, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    if (e != cudaSuccess) {
+        err = std::string("ExpertCache::fill_slot_staged: ") + cudaGetErrorString(e);
+        return false;
+    }
+    ++fills_;
+    return true;
+}
+
 bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, int n, std::string& err) {
     if (sealed_) sealed_write("fill_slot_queued_parts", slot);
     uint8_t* dst = device_slot(slot);

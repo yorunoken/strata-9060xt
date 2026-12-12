@@ -2120,7 +2120,7 @@ static strata::core::GpuPauseIdle g_gpu_pause_idle;
 /// --conversation-spill-persist keeps across restarts).  Only an engine of the same identity reads an image back, and
 /// STRATA_VERSION stays the same across this fork's builds: bump this with every engine change (AGENTS.md), so a new build
 /// never restores an image an older one wrote.  Not in --version or the READY line (setup and the server read those).
-constexpr const char* kForkRev = "rx9060.23";
+constexpr const char* kForkRev = "rx9060.24";
 constexpr int64_t kVramSafeMib =
 #ifdef _WIN32
     1024;   // WDDM pages instead of failing (docs/DETAILS.md, the sysmem fallback): the line #2065 fell below
@@ -22708,6 +22708,32 @@ int main(int argc, char** argv) {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
                 if (p.cache != nullptr && p.first_now >= 0 && !p.cache->scrub_loan_boundary(p.first_now, e)) return false;
+                // STRATA_REFILL_RING=1 (this fork, default 0: off): the slots are refilled through the prompt path's copy threads
+                // and their small pinned ring, one copy a slot (Prefill::refill_slots), instead of a copy into a staging buffer on
+                // this thread, a queued copy and a memset each: 781 slots took 98 ms (8.9 GB/s) before every tool result's first token.
+                static const bool refill_ring = [] { const char* v = std::getenv("STRATA_REFILL_RING"); return v != nullptr && std::atoi(v) != 0; }();
+                if (refill_ring && pf_parts.size() == 1 && p.dev < 0 && p.sp != nullptr && srcp == &src && src.gguf_mode()) {
+                    static bool said = false;
+                    if (!said) std::fprintf(stderr, "strata serve: the lent slots are refilled through the prompt path's copy ring (STRATA_REFILL_RING=1)\n");
+                    said = true;
+                    std::vector<std::pair<int32_t, int32_t>> pairs;
+                    std::vector<int32_t> slots;
+                    pairs.reserve(p.lent.size());
+                    slots.reserve(p.lent.size());
+                    for (const auto& [i, slot] : p.lent) {
+                        pairs.emplace_back((int32_t) (i / g.n_expert), (int32_t) (i % g.n_expert));
+                        slots.push_back(slot);
+                    }
+                    if (!p.sp->refill_slots(*p.cache, pairs, slots, e)) return false;
+                    static const bool check = std::getenv("STRATA_REFILL_CHECK") != nullptr;   // reads every slot back (slow)
+                    for (size_t k = 0; check && k < pairs.size(); ++k) {
+                        const uint8_t* b = srcp->blob_stable(pairs[k].first, pairs[k].second);
+                        if (b == nullptr || !p.cache->verify_slot(slots[k], b, e, (int64_t) src.blob_bytes(pairs[k].first))) return false;
+                    }
+                    if (check) std::fprintf(stderr, "strata serve: refill check: %zu slots hold their experts\n", pairs.size());
+                    for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
+                    return true;
+                }
                 std::vector<std::pair<int32_t, int32_t>> ahead;   // the lent (layer, expert) pairs in refill order
                 int64_t n_ahead = 0, at = 0;
                 if (refill_ahead > 0 && srcp != nullptr) {

@@ -225,6 +225,9 @@ public:
     /// perf-review D-4: `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled
     /// with one `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
     bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    /// The same bytes from a buffer of ours (pinned, the largest blob's size, writable): the zeros behind a short blob are
+    /// written in the buffer and go up with it, so a slot is one copy and not a copy and a memset.  `stream` null: the legacy one.
+    bool fill_slot_staged(int32_t slot, uint8_t* staged, int64_t bytes, void* stream, std::string& err);
     /// `fill_slot_queued` for a blob that is not in one piece: each `parts[i].n` bytes at `parts[i].p` go to byte `parts[i].at`
     /// of the slot (the pieces tile the blob).  Same queue, same `sync_queued`.
     bool fill_slot_queued_parts(int32_t slot, const BlobPart* parts, int n, std::string& err);
