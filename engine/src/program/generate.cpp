@@ -22745,6 +22745,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_Q4S)
                 const auto& rlay = strata::kernels::cpu::expert_layout();
 #endif
+                size_t from_parts = 0;
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
                     if (n_ahead > 0 && at + n_ahead < (int64_t) ahead.size()) (void) srcp->advise_pairs(&ahead[(size_t) (at + n_ahead)], 1);
                     ++at;
@@ -22757,6 +22758,7 @@ int main(int argc, char** argv) {
                     const int np = want_parts ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {
                         if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
+                        ++from_parts;
                         host_res[(size_t) i] = slot;
                         continue;
                     }
@@ -22772,6 +22774,9 @@ int main(int argc, char** argv) {
                     if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
                     host_res[(size_t) i] = slot;
                 }
+                if (trace && refill_parts)
+                    std::fprintf(stderr, "strata trace: STRATA_REFILL_PARTS queued %zu of %zu slots from pieces\n",
+                                 from_parts, p.lent.size());
                 return true;
             };
             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {

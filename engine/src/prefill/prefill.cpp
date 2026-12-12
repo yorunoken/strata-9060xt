@@ -3252,6 +3252,9 @@ bool Prefill::carve(size_t T, void* alloc) {
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
+    if (ok && emb_reuse_account() && std::getenv("STRATA_TRACE"))
+        std::fprintf(stderr, "strata trace: STRATA_EMB_REUSE_ACCOUNT on (chunk %zu, bo shares %zu bytes with emb)\n",
+                     T, T * N * sizeof(float));
     if (m.group_cap > 0 || hcr) {   // activation evidence: once per layout (a chunk size), what the switches took
         std::fprintf(stderr, "strata prefill: chunk %zu tokens:%s%s\n", T,
                      m.group_cap > 0 ? (" STRATA_PF_GROUP_SCRATCH on (GU/H/Hq hold " + std::to_string(m.group_cap) + " rows, not " +
