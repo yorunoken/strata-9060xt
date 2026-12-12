@@ -1,10 +1,14 @@
 // The screened LM head (head_screen.hpp) against native_mmvq's whole one: the best-K logits bit for bit, the rows it computes, the time.
 // headbench HEAD.q6k [X.f32]: the head's raw Q6_K blocks (2048 columns) and, if there, columns as STRATA_HEAD_SCREEN_DUMP writes
-// them; without the second file the columns are mixtures of a few head rows, which is kinder than real ones.
+// them.  Every vouched window is also sampled from both sets of logits (T 1.0, top_p 0.95, top_k 20), plain and against a drafter's
+// distribution (sample_tokens_spec): the draws must agree.  Without the second file the columns are mixtures of a few head rows, which is kinder than real ones.
 #include "strata/kernels/head_screen.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/sampler.hpp"
+#include "strata/core/spec_prob.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,7 +43,10 @@ int main(int argc, char** argv) {
     ck(cudaMalloc((void**) &q, K::native_q8_1_bytes(N, 8)), "q");
     ck(cudaHostAlloc((void**) &hc, 8 * sizeof *hc, cudaHostAllocMapped), "hc"); ck(cudaHostGetDevicePointer((void**) &dc, hc, 0), "dc");
     std::vector<float> ha((size_t) 8 * V), hb((size_t) 8 * V), best;
-    long long bad = 0;
+    long long bad = 0, draws = 0, differ = 0, spec_draws = 0, spec_differ = 0, taken = 0, offered = 0;
+    constexpr int Q = strata::core::kSpecQStride;
+    int *pick, *dq, *dt; ck(cudaMalloc((void**) &pick, 16 * 4), "pick"); ck(cudaMalloc((void**) &dq, 8 * Q * 4), "dq"); ck(cudaMalloc((void**) &dt, 8 * 4), "dt");
+    std::mt19937 rq(11); uint64_t counter = 0;
     for (int bits : {2, 3, 4}) {
         K::HeadScreen* h = K::head_screen_create(w, N, V, bits, k);
         if (!h) { std::printf("%d bits: not created\n", bits); return 1; }
@@ -59,6 +66,27 @@ int main(int argc, char** argv) {
                     best.assign(fa, fa + V); std::nth_element(best.begin(), best.begin() + k - 1, best.end(), std::greater<float>());
                     for (int v = 0; v < V; ++v) { if (fb[v] == K::kScreenOut) missed += fa[v] >= best[k - 1]; else wrong += std::memcmp(fa + v, fb + v, 4) != 0; }
                 }
+                bool all = true; for (int t = 0; t < T; ++t) all &= hc[t].ok == 1;
+                if (!all) continue;
+                K::SamplerParams sp; sp.seed = 1234; sp.counter = counter; counter += T; int got[16];
+                K::sample_tokens(a, T, V, nullptr, 0, sp, pick, s); K::sample_tokens(b, T, V, nullptr, 0, sp, pick + 8, s);
+                ck(cudaStreamSynchronize(s), "draw"); ck(cudaMemcpy(got, pick, 64, cudaMemcpyDeviceToHost), "got");
+                for (int t = 0; t < T; ++t) { ++draws; differ += got[t] != got[8 + t]; }
+                if (T < 2) continue;
+                // the drafter: the best 30 tokens with the target's weights bent at random, its draft drawn from them
+                std::vector<int> ql((size_t) 8 * Q, -1); int dtok[8] = {};
+                for (int t = 0; t + 1 < T; ++t) {
+                    const float* fa = ha.data() + (size_t) t * V; std::vector<int> id(V); for (int v = 0; v < V; ++v) id[v] = v;
+                    std::partial_sort(id.begin(), id.begin() + 30, id.end(), [&](int x, int y) { return fa[x] > fa[y]; });
+                    std::vector<double> pr(30); double sum = 0; std::normal_distribution<double> nd(0, 1.5);
+                    for (int i = 0; i < 30; ++i) sum += pr[i] = std::exp((double) fa[id[i]] - fa[id[0]] + nd(rq));
+                    for (int i = 0; i < 30; ++i) { const float f = (float) (pr[i] / sum); ql[t * Q + i] = id[i]; std::memcpy(&ql[t * Q + strata::core::kSpecQEntries + i], &f, 4); }
+                    dtok[t] = id[std::discrete_distribution<int>(pr.begin(), pr.end())(rq)];
+                }
+                ck(cudaMemcpy(dq, ql.data(), ql.size() * 4, cudaMemcpyHostToDevice), "dq"); ck(cudaMemcpy(dt, dtok, 32, cudaMemcpyHostToDevice), "dt");
+                if (!K::sample_tokens_spec(a, T, V, nullptr, 0, sp, dt, dq, T - 1, pick, s) || !K::sample_tokens_spec(b, T, V, nullptr, 0, sp, dt, dq, T - 1, pick + 8, s)) { std::printf("sample_tokens_spec refused\n"); return 1; }
+                ck(cudaStreamSynchronize(s), "draw"); ck(cudaMemcpy(got, pick, 64, cudaMemcpyDeviceToHost), "got");
+                for (int t = 0; t < T; ++t) { ++spec_draws; spec_differ += got[t] != got[8 + t]; taken += t + 1 < T && got[t] == dtok[t]; offered += t + 1 < T; }
             }
             std::sort(per.begin(), per.end());
             auto time = [&](auto&& f) {
@@ -74,6 +102,8 @@ int main(int argc, char** argv) {
         }
         K::head_screen_destroy(h);
     }
+    std::printf("draws from the screened logits: %lld of %lld plain and %lld of %lld speculative ones differ (%lld of %lld drafts taken)\n", differ, draws, spec_differ, spec_draws, taken, offered);
+    bad += differ + spec_differ;
     std::printf("%s\n", bad ? "FAILED" : "every vouched column has its best 20 logits bit for bit");
     return bad != 0;
 }

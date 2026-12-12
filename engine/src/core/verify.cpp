@@ -5713,7 +5713,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
-        ensure_head_logits(T);
+        if (!screened(T)) ensure_head_logits(T);   // a screened window that settle_screen let through: the sampler reads the best rows only
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
@@ -6008,7 +6008,7 @@ void Verifier::check_screen(int T) {
 
 bool Verifier::settle_screen(int T, std::string& err) {
     if (head_ == nullptr || head_->screen() == nullptr || batch_rec_) return true;
-    head_bitplane_used_ = T <= strata::kernels::kVerifyLongT && screen_rec_[T];   // whoever needs whole logits has them made (ensure_head_logits)
+    head_bitplane_used_ = screened(T);   // whoever needs whole logits has them made (ensure_head_logits)
     if (!head_bitplane_used_) return true;
     ++screen_windows;
     screen_rows += h_screen_[0].rows;

@@ -700,6 +700,7 @@ private:
     strata::kernels::HeadScreenCol *h_screen_ = nullptr, *m_screen_ = nullptr;
     bool settle_screen(int T, std::string& err);   ///< after a window's sync: whole logits where the screen cannot vouch for the pick
     void check_screen(int T);                      ///< STRATA_HEAD_SCREEN_CHECK=1: screened against whole logits, on the host
+    bool screened(int T) const { return T <= strata::kernels::kVerifyLongT && screen_rec_[T]; }   ///< this width's graph runs the screened head
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
