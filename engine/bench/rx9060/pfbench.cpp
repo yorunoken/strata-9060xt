@@ -1,4 +1,6 @@
 // gfx1200 q4_lite. Link the engine libraries, exercise the actual launchers.
+// Match strata_geometry.cmake's QsaAttnPools layout even for an INT8 KV run.
+#define STRATA_KV_FP8 1
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
