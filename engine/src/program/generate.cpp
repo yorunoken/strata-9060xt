@@ -2120,7 +2120,7 @@ static strata::core::GpuPauseIdle g_gpu_pause_idle;
 /// --conversation-spill-persist keeps across restarts).  Only an engine of the same identity reads an image back, and
 /// STRATA_VERSION stays the same across this fork's builds: bump this with every engine change (AGENTS.md), so a new build
 /// never restores an image an older one wrote.  Not in --version or the READY line (setup and the server read those).
-constexpr const char* kForkRev = "rx9060.26";
+constexpr const char* kForkRev = "rx9060.27";
 constexpr int64_t kVramSafeMib =
 #ifdef _WIN32
     1024;   // WDDM pages instead of failing (docs/DETAILS.md, the sysmem fallback): the line #2065 fell below
@@ -13598,9 +13598,10 @@ int main(int argc, char** argv) {
         };
         auto on_part_device = [](int dev) { return strata::core::OnDevice(dev); };
         // `tail` (>= 0): the lent fused layout's MMQ tail in tokens (loan_rules.hpp); -1: today's floor - 1
-        auto part_slots = [&](const PfPart& p, int64_t c, int64_t tail = -1) -> int64_t {
+        // `stage` (>= 0): the KV staging pool's cells (STRATA_KV_STAGE_FIT); -1: the whole context's
+        auto part_slots = [&](const PfPart& p, int64_t c, int64_t tail = -1, int64_t stage = -1) -> int64_t {
             return cache_slots_for(*p.cache, strata::program::split_part_figure(on_part_device, p.dev, [&] {
-                return strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr, tail);
+                return strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr, tail, stage);
             }));
         };
         auto part_bytes = [&](const PfPart& p, int32_t first) -> uint64_t {
@@ -22833,7 +22834,12 @@ int main(int argc, char** argv) {
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
-            auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+            // STRATA_KV_STAGE_FIT=1 (this fork, default 0: off): with the K/V streamed from RAM the prompt path stages one layer's
+            // cells on the card.  Its pool was laid out for the whole context whatever the chat's length: 528 MiB at 524,288 int8 cells,
+            // 468 of the 781 expert slots a tool result borrows, all read back from RAM before its first token.  On: the pool
+            // holds the cells up to `prompt_end`, the request's last position, rounded up.  The same kernels over the same cells.
+            static const bool stage_fit_on = [] { const char* v = std::getenv("STRATA_KV_STAGE_FIT"); return v != nullptr && std::atoi(v) != 0; }();
+            auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t prompt_end) -> bool {
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
@@ -22886,13 +22892,18 @@ int main(int argc, char** argv) {
                 const int64_t floor_t = Prefill::stream_all_min_tokens();
                 const bool tail_ok = tail_loan_on && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
                                      !o.prefill_head_alias && o.batch <= 1;
+                constexpr int64_t kStageStep = 4096;   // cells: ~4 MiB of int8 K/V, so a growing chat does not move the loan every turn
+                const int64_t stage_p = stage_fit_on && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
+                                        !o.prefill_head_alias && o.batch <= 1 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
+                                            ? (prompt_end + kStageStep - 1) / kStageStep * kStageStep : -1;
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                         : want <= p.lent_chunk) continue;
+                        if (prompt_end <= p.sp->stage_room() &&
+                            (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                          : want <= p.lent_chunk)) continue;
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
@@ -22918,13 +22929,13 @@ int main(int argc, char** argv) {
                             return lr::next_tail(p.sp->chunk(), p.sp->layout_tail(), w, lr::segment_tail(tokens, w, floor_t), floor_t);
                         };
                         tail_p = tail_for(want_p);
-                        int64_t need_p = part_slots(p, want_p, tail_p);
+                        int64_t need_p = part_slots(p, want_p, tail_p, stage_p);
                         int64_t want_cut = want;   // the chunk this request asked for (the equal one when keep_equal took it)
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                         if (pf_declined_eq > 0 && want == want_full) {
                             const int64_t eq_w = loan_chunk(tokens, pf_declined_eq);
                             const int64_t eq_tail = tail_for(eq_w);
-                            const int64_t eq_need = part_slots(p, eq_w, eq_tail);
+                            const int64_t eq_need = part_slots(p, eq_w, eq_tail, stage_p);
                             if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, (int64_t) p.cache->slots() - (int64_t) g_lend_keep)) {
                                 std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: the old cut's "
                                              "buffers do not fit the slots that can be lent, the equal cut's do\n",
@@ -22939,7 +22950,7 @@ int main(int argc, char** argv) {
                         while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) && want_p > 256) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             tail_p = tail_for(want_p);
-                            need_p = part_slots(p, want_p, tail_p);
+                            need_p = part_slots(p, want_p, tail_p, stage_p);
                         }
                         if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
@@ -22955,9 +22966,11 @@ int main(int argc, char** argv) {
                                          (long long) need_p, (long long) (p.cache->slots() - p.first));
                         first = (int32_t) (p.cache->slots() - need_p);
                     }
-                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
+                    const int64_t room_p = stage_p >= 0 ? stage_p : std::numeric_limits<int64_t>::max();
+                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail()) ||
+                        room_p != p.sp->stage_room()) {
                         const auto t_rl = Clock::now();
-                        if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e, tail_p)) return false;
+                        if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e, tail_p, stage_p)) return false;
                         p.first_now = first;
                         if (tail_p >= 0) {
                             static bool said = false;
@@ -22990,6 +23003,7 @@ int main(int argc, char** argv) {
                 if (trace) {
                     int64_t n_lent = 0;
                     for (const PfPart& p : pf_parts) n_lent += (int64_t) p.lent.size();
+                    if (stage_p >= 0) std::fprintf(stderr, "strata trace: the KV staging pool holds %lld cells (STRATA_KV_STAGE_FIT)\n", (long long) stage_p);
                     std::fprintf(stderr, "strata trace: lent %lld slots for %lld tokens in %.1f ms\n", (long long) n_lent,
                                  (long long) want, std::chrono::duration<double, std::milli>(Clock::now() - t_ln).count());
                     std::fflush(stderr);
@@ -23966,7 +23980,7 @@ int main(int argc, char** argv) {
                 // another, and the loan decides which experts are read in place: bits)
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
-                if (!win && !lend(to - at, err, plan_lend)) {
+                if (!win && !lend(to - at, err, plan_lend, n)) {
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;
                 }

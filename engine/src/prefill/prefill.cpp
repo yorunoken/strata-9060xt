@@ -1826,6 +1826,7 @@ struct Prefill::Impl {
     // only write stream_all_min() - 1 of its rows into them; fused_layout() keeps the two in step (#583, #954)
     bool fused_bufs = false;
     int64_t tail_req = -1;   // the MMQ tail (tokens) the fused layout was carved for: -1 = stream_all_min() - 1 (start-up, the way back); relayout's `tail`
+    int64_t stage_cells = -1;   // KV streaming: the cells the staging pool holds (-1: the whole context); relayout's `stage_cells`
     std::unique_ptr<Stager> stager;         // the unpinned experts' host copies (step 4)
 #if defined(__linux__) && defined(STRATA_USE_HIP)
     bool cold_ahead_done = false;
@@ -1912,15 +1913,19 @@ namespace {
 // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
+// `cells` (>= 0): the pool holds the cells [0, cells) only (relayout's `stage_cells`).  Its pages are the identity, so a
+// shorter pool is a prefix of the whole context's, and a chunk at [p0, p0 + T) touches [0, p0 + T) alone.
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
-                strata::kernels::KvHostPools& st, bool& ok) {
+                strata::kernels::KvHostPools& st, bool& ok, int64_t cells) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
     own.owned = o_borrowed.owned;
     Alloc& o = stage_own() ? own : o_borrowed;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+    const int64_t pages = cells < 0 ? (int64_t) q0.n_pages
+                                    : std::min<int64_t>(q0.n_pages, (cells + s.page_size - 1) / s.page_size);
+    const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
     if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
@@ -3249,7 +3254,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
-    take_stage(o, ss, s, m.stage, ok);
+    take_stage(o, ss, s, m.stage, ok, m.stage_cells);
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
     if (ok && emb_reuse_account() && std::getenv("STRATA_TRACE"))
@@ -3305,8 +3310,9 @@ bool Prefill::refill_slots(core::ExpertCache& cache, const std::vector<std::pair
     return true;
 }
 
-bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail) {
+bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail, int64_t stage_cells) {
     Impl& m = *impl_;
+    m.stage_cells = stage_cells;   // read by carve
     m.tail_req = tail;   // read by carve (a failure leaves the layout unusable as before; the caller ends the request)
     if (m.borrow_spill) {
         err = "prefill: a hybrid borrowed/owned layout cannot be changed between requests";
@@ -3345,6 +3351,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
 }
 
 int64_t Prefill::chunk() const { return impl_->T; }
+int64_t Prefill::stage_room() const { return impl_->stage_cells >= 0 ? impl_->stage_cells : std::numeric_limits<int64_t>::max(); }
 int64_t Prefill::layout_tail() const { return impl_->tail_req; }
 int64_t Prefill::tail_room() const {
     const Impl& m = *impl_;
@@ -4089,8 +4096,9 @@ int64_t Prefill::chain_experts_streamed() const {
     return sum;
 }
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t tail) {
-    return bytes_needed_impl(g, ss, chunk, false, src, tail);
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t tail,
+                               int64_t stage_cells) {
+    return bytes_needed_impl(g, ss, chunk, false, src, tail, stage_cells);
 }
 
 // What `init` really allocates when the prompt path owns its buffers (no loan): every cudaMalloc rounds up to a 2 MiB
@@ -4101,7 +4109,7 @@ uint64_t Prefill::bytes_needed_owned(const core::ModelGeometry& g, const core::S
 }
 
 uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                    bool owned_pages, bool src, int64_t tail) {
+                                    bool owned_pages, bool src, int64_t tail, int64_t stage_cells) {
     // the same allocation sequence as `init` (`carve`), counted - with the MoE layout `carve` picks for the same source
     const size_t T = (size_t) chunk;
     bool ok = true;
@@ -4173,7 +4181,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     f(T * N);
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
-    take_stage(o, ss, s, stage, ok);
+    take_stage(o, ss, s, stage, ok, stage_cells);
     return o.used + (8u << 20);   // alignment slack
 }
 
@@ -4962,6 +4970,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (m.fused_bufs && T < stream_all_min() && T > tail_room()) {
             err = "prefill: a chunk of " + std::to_string((long long) T) + " tokens below the stream floor does not fit the fused layout's tail of " +
                   std::to_string((long long) tail_room()) + " tokens";
+            return false;
+        }
+        if (p0 + T > stage_room()) {   // the lend sizes the pool for the whole prompt: the clean error for anything that drifts from it
+            err = "prefill: a chunk ending at position " + std::to_string((long long) (p0 + T)) + " does not fit the KV staging pool of " +
+                  std::to_string((long long) stage_room()) + " cells";
             return false;
         }
         // STRATA_KVA: this chunk is approximated in the layers at and after the split when its last position is
@@ -9838,6 +9851,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const Seg& sg = segs[i];
         return (size_t) depth < sg.stage_ss.size() && sg.stage_ss[(size_t) depth] != nullptr ? sg.stage_ss[(size_t) depth] : m.ss;
     };
+    for (const Seg& sg : segs)
+        if (sg.pos0 + sg.n > stage_room()) {
+            err = "prefill: a prompt ending at position " + std::to_string((long long) (sg.pos0 + sg.n)) + " does not fit the KV staging pool of " +
+                  std::to_string((long long) stage_room()) + " cells";
+            return false;
+        }
     core::SessionState* ssp = ss_of(0);
     const bool multi = segs.size() > 1;
     int64_t n = 0;                       // all the prompts' tokens
