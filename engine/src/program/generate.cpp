@@ -136,6 +136,7 @@
 #include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
+#include "strata/program/host_keep.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/program/stage_reserve.hpp"
 #include "strata/program/split_walk.hpp"
@@ -168,6 +169,8 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #endif
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -2117,7 +2120,7 @@ static strata::core::GpuPauseIdle g_gpu_pause_idle;
 /// --conversation-spill-persist keeps across restarts).  Only an engine of the same identity reads an image back, and
 /// STRATA_VERSION stays the same across this fork's builds: bump this with every engine change (AGENTS.md), so a new build
 /// never restores an image an older one wrote.  Not in --version or the READY line (setup and the server read those).
-constexpr const char* kForkRev = "rx9060.22";
+constexpr const char* kForkRev = "rx9060.23";
 constexpr int64_t kVramSafeMib =
 #ifdef _WIN32
     1024;   // WDDM pages instead of failing (docs/DETAILS.md, the sysmem fallback): the line #2065 fell below
@@ -17983,6 +17986,28 @@ int main(int argc, char** argv) {
                          (double) bytes / (1ull << 20), std::chrono::duration<double, std::milli>(Clock::now() - start).count());
         }
 #endif
+        // STRATA_HOST_KEEP=1 (this fork, off by default): the experts VRAM does not hold stay in the page cache (program/host_keep.hpp)
+        std::unique_ptr<strata::program::HostKeep> host_keep;
+#if defined(__linux__)
+        if (const char* v = std::getenv("STRATA_HOST_KEEP"); v && std::strcmp(v, "1") == 0 && srcp == &src && src.gguf_mode() &&
+            !src.unbuffered() && !src.io_prefetch() && !multi_gpu && stages.empty() && !host_res.empty()) {
+            strata::program::HostKeep::Hooks hk;
+            hk.blob_bytes = [](int32_t l) { return (uint64_t) strata::kernels::cpu::expert_layout().blob_bytes(l); };
+            hk.cached = [&src](int32_t l, int32_t e) { return src.page_cached(l, e); };
+            hk.ask = [&src](const strata::program::HostKeep::Pair* pairs, int64_t n) { (void) src.advise_pairs(pairs, n); };
+            hk.available = [] {
+                strata::core::detail::HostMemory hm;
+                return strata::core::detail::host_available_memory(hm) ? hm.available : 0;
+            };
+            hk.on_thread = [] {
+                strata::platform::name_this_thread("strata-keep");
+                strata::aux_cpus::pin_current_thread();
+                (void) ::setpriority(PRIO_PROCESS, (id_t) ::syscall(SYS_gettid), 10);
+            };
+            host_keep = std::make_unique<strata::program::HostKeep>((int32_t) g.n_expert, std::move(hk));
+            std::fprintf(stderr, "strata serve: the experts VRAM does not hold are kept in the page cache (STRATA_HOST_KEEP=1)\n");
+        }
+#endif
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
@@ -24142,6 +24167,7 @@ int main(int argc, char** argv) {
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
             int64_t dec_windows = 0, dec_T = 0;
+            int64_t keep_windows = 0;   // STRATA_HOST_KEEP: this request's windows so far
             const int64_t decode_hits0 = drive.d.cache_hits;
             // CS-T: the RAM and file tiers of this request (the mmap source; 0 with the arena)
             const int64_t ram0 = src.ram_reads(), files0 = src.file_reads();
@@ -25600,6 +25626,7 @@ int main(int argc, char** argv) {
                                              "per token)\n", asw.trial_ms_per_token(), asw.measure_ms_per_token());
                     }
                 }
+                if (host_keep && keep_windows++ % 64 == 0) host_keep->post(host_res);   // after the tier's join: nobody writes the table now
                 if (!drafted) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
@@ -26263,6 +26290,14 @@ int main(int argc, char** argv) {
                              src.gguf_mode() ? " (the GGUF in place)" : "");
                 // what the OS did for this request (since the previous one): the drive's share of the file tier's reads
                 // against the page cache's, and what the I/O path did about it
+                if (host_keep) {
+                    static strata::program::HostKeep::Counters k0;
+                    const auto k = host_keep->counters();
+                    std::fprintf(stderr, "strata serve: host-only experts: %llu looks, %llu held back (too little RAM), asked for %llu dropped experts (%.1f MB)\n",
+                                 (unsigned long long) (k.passes - k0.passes), (unsigned long long) (k.held_back - k0.held_back),
+                                 (unsigned long long) (k.asked - k0.asked), (double) (k.asked_bytes - k0.asked_bytes) / 1e6);
+                    k0 = k;
+                }
                 static strata::platform::ProcIo io_prev;
                 static strata::core::FileExpertSource::IoCounters ic_prev;
                 static uint64_t fb_prev = 0;
