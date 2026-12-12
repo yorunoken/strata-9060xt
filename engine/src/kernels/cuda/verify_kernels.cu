@@ -3894,6 +3894,38 @@ __global__ void l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks)
 }
 }  // namespace
 
+namespace {
+// every wave takes each W-th 4 KiB piece of the ranges laid end to end
+__global__ void side_prefetch_kernel(const SidePrefetch s, uint32_t waves) {
+#if defined(__HIPCC__) && defined(__GFX12__)
+    uint32_t skip = blockIdx.x * 4096u;
+    for (int r = 0; r < s.n; ++r) {
+        uint32_t o = skip;
+        for (; o < s.bytes[r]; o += waves * 4096u)
+            __builtin_amdgcn_s_prefetch_data((const __attribute__((address_space(4))) void*) (s.ptr[r] + o), 31);
+        skip = o - ((s.bytes[r] + 4095u) & ~4095u);
+    }
+#else
+    (void) s; (void) waves;
+#endif
+}
+}  // namespace
+
+void side_prefetch(const SidePrefetch& set, void* stream) {
+#if defined(__HIPCC__)
+    static const bool gfx12 = [] {
+        cudaDeviceProp p; int dev = 0;
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess && gfx_arch_is_gfx12(p.gcnArchName);
+    }();
+    static const int waves = [] { const char* e = std::getenv("STRATA_SIDE_PF_WAVES"); const int w = e != nullptr ? std::atoi(e) : 64; return w < 1 ? 1 : w > 1024 ? 1024 : w; }();
+    if (!gfx12 || set.n <= 0) return;
+    side_prefetch_kernel<<<(unsigned) waves, 32, 0, (cudaStream_t) stream>>>(set, (uint32_t) waves);
+    check("side_prefetch");
+#else
+    (void) set; (void) stream;
+#endif
+}
+
 void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
     if (set.n <= 0) return;
     L2PrefetchSet s = set;

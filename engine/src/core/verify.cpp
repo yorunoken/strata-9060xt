@@ -2014,6 +2014,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                          l2pf_env, (double) max_layer / 1048576.0, l2pf_mib > 0 ? ", capped" : "");
         }
     }
+    // rx9060 (STRATA_SIDE_PF=<points>, gfx12, default off): asks for the dense weights of the launches ahead while memory is idle.
+    // Values cannot change; whether it is faster depends on the launches' packets not waiting for the kernel before them, which
+    // bench/rx9060/aqlhook.cpp arranges (AQLH_NOBAR=side_prefetch).  1: ssm_out beside the conv, 2: the shared expert beside the
+    // routing, 4: the next layer's first reads beside the combine, 8: what follows the attention beside the block choice.
+    static const int side_env = [] { const char* e = std::getenv("STRATA_SIDE_PF"); return e != nullptr ? std::atoi(e) : 0; }();
+    auto side_pf = [&](int point, int64_t layer, std::initializer_list<const char*> names) {
+        if ((side_env & point) == 0 || G != 1 || batch_rec_ || layer >= g.n_layers) return;
+        const LayerView sv(wt, layer);
+        strata::kernels::SidePrefetch set;
+        for (const char* name : names) {
+            const WeightRef* w = sv.get(name);
+            if (w == nullptr) continue;
+            if (w->hc_q8 != nullptr) set.add(w->hc_q8, (uint64_t) w->elements / 32 * 34);
+            else if (w->native_data != nullptr) set.add(w->native_data, w->native_bytes);
+            else if (w->data != nullptr && w->resident) set.add(w->data, w->bytes);
+        }
+        strata::kernels::side_prefetch(set, cs);
+    };
     const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer;   // STRATA_SIDE_MIXER wins
     auto fork = [&](int i) {
         cudaEventRecord(df_fork_, cs);
@@ -2546,6 +2564,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
                                   self_commit);
+                side_pf(1, l, {"ssm_out.weight"});
                 stamp(l, 3, grp);
 #ifdef STRATA_WITH_LOOP
                 if (gdn_br) {   // gate, beta and z, before the recurrence reads them
@@ -3390,6 +3409,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: the queries' branch could not join";
                     return false;
                 }
+                side_pf(8, l, {"attn_output.weight", "hc_ffn_down.weight", "hc_ffn_up.weight", "ffn_gate_inp.weight"});
                 stamp(l, 11, grp);
                 const int32_t* const attn_step = tree_rec_ ? (step_tree_attn_ + tb * kStepCount) : (step_ + tb * kStepCount);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
@@ -3616,6 +3636,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                  plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
                                                  xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
                         rhp_done = true;
+                        side_pf(2, l, {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"});
                     } else if (!rhp_done) {
                         native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
                     }
@@ -4093,6 +4114,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
                                 LoopTarget::kMlp, n, cs, cd_omega_ + tb);
 #endif
+        side_pf(4, l + 1, {"hc_attn_down.weight", "hc_attn_up.weight", "attn_qkv.weight", "attn_gate.weight", "attn_q.weight"});
         stamp(l, 24, grp);
 #ifdef STRATA_WITH_LOOP
         // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows

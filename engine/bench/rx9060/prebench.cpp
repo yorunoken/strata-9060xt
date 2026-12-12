@@ -4,6 +4,9 @@
 //   queue W a kernel of W waves on a second stream, running for the whole chain: it polls the layer counter that the chain's first
 //           launch writes and reads the layer's weights into the 32 MB cache
 //   carry W the filler launches bring W extra waves each, which read their share of the weights (no second queue)
+//   side W  beside every filler a launch of W waves that asks for its share with s_prefetch_data and ends; sideld W: with plain loads.
+//           These only overlap the filler when their packets' barrier bit is cleared, which HIP cannot do: run under the packet hook,
+//           LD_PRELOAD=aqlhook.so AQLH_NOBAR=side_prefetch,side_load (aqlhook.cpp here).  Without it they show the cost alone.
 // Every arm's projection output is compared with base's.   build: fb.sh prebench (links libstrata_kernels.a)
 #include "strata/kernels/native_mmvq.hpp"
 #include <cuda_runtime.h>
@@ -45,6 +48,16 @@ __global__ void filler(float* a, int loops, int* progress, int layer, const uint
     for (int k = 0; k < loops; ++k) x = x * 0.999f + 0.5f;
     a[t] = x;
 }
+// piece `piece` of `pieces` of the weights, 4 KiB an instruction; nothing comes back to the wave
+__global__ void side_prefetch(const uint8_t* pf, uint32_t bytes, uint32_t waves, uint32_t piece, uint32_t pieces) {
+    const uint32_t part = (bytes / pieces + 4095) & ~4095u, from = piece * part, to = min(from + part, bytes);
+    for (uint32_t o = from + blockIdx.x * 4096u; o < to; o += waves * 4096u)
+        __builtin_amdgcn_s_prefetch_data((const __attribute__((address_space(4))) void*) (pf + o), 31);
+}
+__global__ void side_load(const uint8_t* pf, uint32_t bytes, uint32_t waves, uint32_t piece, uint32_t pieces) {
+    const uint32_t part = (bytes / pieces + 4095) & ~4095u, from = piece * part;
+    if (from < bytes) touch(pf + from, min(part, bytes - from), blockIdx.x, waves, threadIdx.x);
+}
 // the background prefetcher: one wave a group.  `n` layers; gives up after a bounded number of polls (it can never hang the card)
 __global__ void ahead(const uint8_t* const* w, uint32_t bytes, int n, const int* progress, uint32_t waves, int* late) {
     const uint32_t wave = blockIdx.x, lane = threadIdx.x;
@@ -81,7 +94,7 @@ int main(int argc, char** argv) {
       ck(cudaMemcpy(x, h.data(), h.size(), cudaMemcpyHostToDevice), "x"); }
     std::vector<const uint8_t*> tab(L); for (int l = 0; l < L; ++l) tab[l] = w + l * stride;
     const uint8_t** dt; ck(cudaMalloc(&dt, L * 8), "t"); ck(cudaMemcpy(dt, tab.data(), L * 8, cudaMemcpyHostToDevice), "t");
-    enum { BASE, HOT, QUEUE, CARRY, FILLONLY };
+    enum { BASE, HOT, QUEUE, CARRY, FILLONLY, SIDE, SIDELD };
     std::vector<float> ref(size_t(NC) * n_out), got(ref.size());
     auto arm = [&](int kind, int W) {
         cudaGraph_t g; ck(cudaStreamBeginCapture(s, hipStreamCaptureModeRelaxed), "cap");
@@ -90,6 +103,8 @@ int main(int argc, char** argv) {
             for (int f = 0; f < FILL; ++f) {
                 const unsigned pw = kind == CARRY ? W / 8 : 0;
                 filler<<<256 + pw, 256, 0, s>>>(a, loops, f == 0 ? prog : nullptr, l, p, (uint32_t) bytes, pw, f, FILL);
+                if (kind == SIDE) side_prefetch<<<W, 32, 0, s>>>(p, (uint32_t) bytes, W, f, FILL);
+                if (kind == SIDELD) side_load<<<W, 32, 0, s>>>(p, (uint32_t) bytes, W, f, FILL);
             }
             if (kind != FILLONLY) FL::mmvq_flat_kernel<FL::Q45K<false>, 3, 6><<<(n_out + R - 1) / R + 1, 32, 0, s>>>(p, x, y, n_in, n_out, nullptr, nullptr, 0);
         }
@@ -108,7 +123,7 @@ int main(int argc, char** argv) {
         if (kind != FILLONLY && kind != HOT) { ck(cudaMemcpy(got.data(), y, got.size() * 4, cudaMemcpyDeviceToHost), "c"); if (kind == BASE) ref = got; else for (size_t i = 0; i < got.size(); ++i) diff += std::memcmp(&ref[i], &got[i], 4) != 0; }
         int lt; ck(cudaMemcpy(&lt, late, 4, cudaMemcpyDeviceToHost), "c");
         ck(cudaGraphExecDestroy(e), "d"); ck(cudaGraphDestroy(g), "d"); std::sort(t.begin(), t.end());
-        static const char* nm[] = {"base", "hot", "queue", "carry", "fill only"};
+        static const char* nm[] = {"base", "hot", "queue", "carry", "fill only", "side", "sideld"};
         std::printf("%-10s W %4d  %7.2f us a layer (p25 %7.2f, p75 %7.2f)  differ %ld  late %d\n", nm[kind], W, t[t.size() / 2], t[t.size() / 4], t[t.size() * 3 / 4], diff, lt);
         std::fflush(stdout);
     };
@@ -117,5 +132,7 @@ int main(int argc, char** argv) {
         arm(FILLONLY, 0); arm(BASE, 0); arm(HOT, 0);
         for (int W : {16, 32, 64, 128, 256}) arm(QUEUE, W);
         for (int W : {64, 128, 256, 512}) arm(CARRY, W);
+        for (int W : {16, 64, 256}) arm(SIDE, W);
+        for (int W : {64, 256}) arm(SIDELD, W);
     }
 }

@@ -174,6 +174,16 @@ struct L2PrefetchSet {
     }
 };
 void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream);
+/// rx9060 (STRATA_SIDE_PF): asks the caches for a few ranges with s_prefetch_data and ends; nothing is read into registers or
+/// written.  gfx12 only, a no-op elsewhere.
+struct SidePrefetch {
+    static constexpr int kMax = 6;
+    const uint8_t* ptr[kMax] = {};
+    uint32_t bytes[kMax] = {};
+    int n = 0;
+    void add(const void* p, uint64_t b) { if (p != nullptr && b > 0 && n < kMax) { ptr[n] = (const uint8_t*) p; bytes[n++] = (uint32_t) b; } }
+};
+void side_prefetch(const SidePrefetch& set, void* stream);
 /// wait_flag_ge and copy_i32_from_mapped in ONE launch (143-amdk): thread 0 spins on *flag >= value, the block then
 /// copies dst[0, n) = src[0, n) (mapped host memory, volatile reads).  One kernel node fewer per layer: a dependent
 /// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).
