@@ -27,6 +27,7 @@
 #include "strata/kernels/pdl.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
+#include "experts_flat.cuh"
 #endif
 #include "s26_tsum.cuh"
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
@@ -7781,6 +7782,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
     const bool v1 = g_grouped_v1;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static const bool flat = [] {
+        const char* v = std::getenv("STRATA_EXPERTS_FLAT");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (flat && !v1 && g_exp_mode < 0 && g_exp_phase != 3 && cap_entries <= 48 && cap_groups <= 48 &&
+        (grid_groups <= 0 || grid_groups >= cap_groups) &&
+        experts_flat(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, (int) cap_groups, (int) cap_entries,
+                     X, hq, out, stream, g_exp_phase)) {
+        check("native_expert_grouped/flat");
+        return;
+    }
+#endif
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     // gu_sub16_rows: launch_gu takes the 16-row (16-lane) kernel only for a split format whose rows have exactly 80 calls
     // (native_gu_multi_kernel: xb == 80 && nb * ipb == 80); every other row shape runs its full-warp rows, 8 a block, in
