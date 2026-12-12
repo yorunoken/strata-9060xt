@@ -2484,12 +2484,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
+                // STRATA_MMVQ_FLAT=1: qkv and the gate (one input, one format in this model's files) in one launch
+                bool z_done = false;
+#ifdef STRATA_WITH_LOOP
+                const bool z_pair = !gdn_side_proj && !gdn_br && !has_gdn_l;
+#else
+                const bool z_pair = !side_proj && !br;
+#endif
+                if (z_pair && strata::kernels::mmvq_flat_on() && wqkv->native_type == wg->native_type)
+                    z_done = strata::kernels::mmvq_flat2(wqkv->native_type, wqkv->native_data, qkv + (size_t) tb * C, (int) C,
+                                                         wg->native_data, z_ + (size_t) tb * ZV, (int) ZV, xq_, (int) N, n, cs);
+                if (!z_done) {
 #ifdef STRATA_WITH_LOOP
                 if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
 #else
                 if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
 #endif
+                }
                 stamp(l, 2, grp);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
                 if (batch_rec_ && g_batch_gdn_groups && te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
@@ -2560,10 +2572,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              n, cs);
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj && !z_done) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
 #else
-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!side_proj && !z_done) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
 #endif
                 stamp(l, 5, grp);
 #ifdef STRATA_WITH_LOOP

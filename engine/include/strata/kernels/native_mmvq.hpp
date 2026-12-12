@@ -156,6 +156,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream);
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / shape / input, in ONE launch,
 /// bitwise the two calls. Returns false (nothing launched) where that is not the case (Q8_0, 2-8 columns only).
+/// rx9060, STRATA_MMVQ_FLAT=1 (gfx12, off by default): the projection with one wave for several whole rows (mmvq_flat.cuh), bitwise
+/// native_mmvq's, at 1-8 columns.  `native_mmvq` and `native_mmvq_pair` use it by themselves.  w2 (n2 rows, the same format and
+/// input, into y2) runs in the same launch; n2 = 0: one matrix.  False: not this device, format or shape, nothing was launched.
+bool mmvq_flat_on();
+bool mmvq_flat2(int ggml_type, const void* w, float* y, int n_out, const void* w2, float* y2, int n2, const void* x_q8_1, int n_in,
+                int ncols, void* stream);
+
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream);
 
