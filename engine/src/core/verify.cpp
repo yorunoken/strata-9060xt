@@ -929,9 +929,9 @@ Verifier::~Verifier() {
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_, h_screen_};
 #else
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_screen_};
 #endif
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -1243,6 +1243,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
               mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
                      (void**) &m_nf_) &&
+              mapped((size_t) strata::kernels::kVerifyLongT * sizeof(strata::kernels::HeadScreenCol), (void**) &h_screen_, (void**) &m_screen_) &&
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
               mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
@@ -4221,6 +4222,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // chunk - the same launches as before - for every window up to kFusedGrMaxT tokens)
     stamp(g.n_layers, 0, 0);
     head_bitplane_used_ = false;
+    if (!batch_rec_) screen_rec_[T] = false;
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
@@ -4315,7 +4317,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
                                                  ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                                  : nullptr;
-                    if (head_->is_split() && T <= head_->max_split_t()) {
+                    if (head_->screen() != nullptr && !batch_rec_ && HT == T && !logits_dump && h_screen_ != nullptr) {
+                        // STRATA_HEAD_SCREEN: only the rows that can be picked are exact; settle_screen() looks after the sync
+                        strata::kernels::head_screen_logits(head_->screen(), xq_, T, hl, m_screen_, cs);
+                        screen_rec_[T] = true;
+                    } else if (head_->is_split() && T <= head_->max_split_t()) {
                         head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                                 nf_dst, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
@@ -5681,6 +5687,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
         return true;
     }
+    if (!settle_screen(T, err)) return false;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
@@ -5936,6 +5943,65 @@ void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
     strata_store_fence();
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
+}
+
+void Verifier::check_screen(int T) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_HEAD_SCREEN_CHECK"); return v != nullptr && v[0] == '1'; }();
+    if (!on) return;
+    static long long rows = 0, vouched = 0, exact = 0, wrong_bits = 0, missed = 0;
+    static double room = 1e30;   // the smallest (K-th best exact logit - cut) of a vouched row
+    static std::FILE* dump = [] { const char* p = std::getenv("STRATA_HEAD_SCREEN_DUMP"); return p != nullptr ? std::fopen(p, "wb") : nullptr; }();
+    const size_t V = (size_t) n_vocab_, K = (size_t) strata::kernels::head_screen_top_k(head_->screen());
+    std::vector<float> part((size_t) T * V), full((size_t) T * V);
+    bool ok = cudaMemcpy(part.data(), head_logits_, part.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (dump != nullptr) {   // the columns themselves, T x n_embd floats a window: headbench and the bit-width study read them
+        std::vector<float> x((size_t) T * (size_t) g_->n_embd);
+        if (cudaMemcpy(x.data(), head_mixed_, x.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess) std::fwrite(x.data(), 4, x.size(), dump);
+    }
+    ensure_head_logits(T);
+    ok = ok && cudaMemcpy(full.data(), head_logits_, full.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    ok = ok && cudaMemcpy(head_logits_, part.data(), part.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;   // go on as without the check
+    head_bitplane_used_ = true;
+    if (!ok) { std::fprintf(stderr, "strata head screen check: a copy failed\n"); (void) cudaGetLastError(); return; }
+    for (int t = 0; t < T; ++t) {
+        ++rows;
+        if (h_screen_[t].ok != 1) continue;
+        ++vouched;
+        const float *p = part.data() + (size_t) t * V, *f = full.data() + (size_t) t * V;
+        std::vector<float> best(f, f + V);
+        std::nth_element(best.begin(), best.begin() + (long) (K - 1), best.end(), std::greater<float>());
+        const float kth = best[K - 1];
+        for (size_t v = 0; v < V; ++v) {
+            if (p[v] == strata::kernels::kScreenOut) missed += f[v] >= kth;
+            else { ++exact; wrong_bits += std::memcmp(p + v, f + v, 4) != 0; }
+        }
+        room = std::min(room, (double) kth - (double) h_screen_[t].cut);
+    }
+    if (screen_windows % 200 == 0)
+        std::fprintf(stderr, "strata head screen check: %lld rows, %lld vouched for, %.0f exact logits each, %lld with other bits, "
+                             "%lld of the best %zu missed, least K-th best minus cut %.3f; whole head in %lld of %lld windows\n",
+                     rows, vouched, vouched > 0 ? (double) exact / (double) vouched : 0.0, wrong_bits, missed, K, room,
+                     (long long) screen_full, (long long) screen_windows);
+}
+
+bool Verifier::settle_screen(int T, std::string& err) {
+    if (head_ == nullptr || head_->screen() == nullptr || batch_rec_) return true;
+    head_bitplane_used_ = T <= strata::kernels::kVerifyLongT && screen_rec_[T];   // whoever needs whole logits has them made (ensure_head_logits)
+    if (!head_bitplane_used_) return true;
+    ++screen_windows;
+    screen_rows += h_screen_[0].rows;
+    check_screen(T);
+    const strata::kernels::SamplerParams& p = sampling_;
+    bool whole = head_sampling_ && (hist_d_ != nullptr || p.logit_bias != nullptr ||   // these move logits after the screen
+                                    (!p.greedy && p.temperature > 0.0f && (p.top_k < 1 || p.top_k > strata::kernels::head_screen_top_k(head_->screen()))));
+    for (int t = 0; t < T; ++t) whole |= h_screen_[t].ok != 1;
+    if (!whole) return true;
+    ++screen_full;
+    ensure_head_logits(T);
+    strata::kernels::argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs_);
+    if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify: the whole head after a screened window failed"; return false; }
+    return true;
 }
 
 void Verifier::ensure_head_logits(int T) {
@@ -7773,6 +7839,10 @@ bool Verifier::copy_logits(int t, float* host) const {
 #endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    if (head_bitplane_used_ && head_ != nullptr && head_->screen() != nullptr) {
+        const_cast<Verifier*>(this)->ensure_head_logits(last_t_);
+        (void) cudaStreamSynchronize(cs_);
+    }
     ensure_full_logits(last_t_, true);
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -8077,6 +8147,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
+    if (!settle_screen(T, err)) return false;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)

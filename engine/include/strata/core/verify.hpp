@@ -31,6 +31,7 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#include "strata/kernels/head_screen.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -217,6 +218,7 @@ public:
     }
 
     /// Counters of the rejection path (windows judged, drafts kept / offered over its rows with a q list).
+    int64_t screen_windows = 0, screen_full = 0, screen_rows = 0;   ///< STRATA_HEAD_SCREEN: windows, those that needed the whole head, exact rows
     int64_t spec_windows = 0;
 
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose
@@ -694,6 +696,10 @@ private:
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
+    bool screen_rec_[strata::kernels::kVerifyLongT + 1] = {};   ///< this width's graph ends in head_screen_logits
+    strata::kernels::HeadScreenCol *h_screen_ = nullptr, *m_screen_ = nullptr;
+    bool settle_screen(int T, std::string& err);   ///< after a window's sync: whole logits where the screen cannot vouch for the pick
+    void check_screen(int T);                      ///< STRATA_HEAD_SCREEN_CHECK=1: screened against whole logits, on the host
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)

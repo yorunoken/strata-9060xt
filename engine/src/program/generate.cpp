@@ -2117,7 +2117,7 @@ static strata::core::GpuPauseIdle g_gpu_pause_idle;
 /// --conversation-spill-persist keeps across restarts).  Only an engine of the same identity reads an image back, and
 /// STRATA_VERSION stays the same across this fork's builds: bump this with every engine change (AGENTS.md), so a new build
 /// never restores an image an older one wrote.  Not in --version or the READY line (setup and the server read those).
-constexpr const char* kForkRev = "rx9060.20";
+constexpr const char* kForkRev = "rx9060.21";
 constexpr int64_t kVramSafeMib =
 #ifdef _WIN32
     1024;   // WDDM pages instead of failing (docs/DETAILS.md, the sysmem fallback): the line #2065 fell below
@@ -26353,6 +26353,9 @@ int main(int argc, char** argv) {
                              (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
+            if (ver.screen_windows > 0)   // STRATA_HEAD_SCREEN, since the start
+                std::fprintf(stderr, "strata serve: head screen: %lld windows, %lld needed the whole head, %.0f exact rows a window\n",
+                             (long long) ver.screen_windows, (long long) ver.screen_full, (double) ver.screen_rows / (double) ver.screen_windows);
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
@@ -28075,6 +28078,9 @@ int main(int argc, char** argv) {
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
             std::printf("  (min draft probability %.2f, draft-conf %.2f, cost rule %d)\n", o.spec_min_p, o.draft_conf, spec_cost ? 1 : 0);
         }
+        if (ver.screen_windows > 0)
+            std::printf("%-24s %lld windows, %lld needed the whole head, %.0f exact rows a window\n", "head screen", (long long) ver.screen_windows,
+                        (long long) ver.screen_full, (double) ver.screen_rows / (double) ver.screen_windows);
         if (ver.spec_windows > 0)   // STRATA_SPEC_PROB: windows judged against the MTP's q lists (only an MTP-drawn window should be)
             std::printf("%-24s %lld windows judged against q lists (source: %s)\n", "probabilistic accept", (long long) ver.spec_windows,
                         spec_uses_df2 ? "DFlash2" : "MTP");
