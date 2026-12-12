@@ -70,22 +70,22 @@ native_w11_v2_kernel(Batch b, NativeGeom geo, const int32_t* offsets, const uint
                 float dx[2];
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
-                    const int block = (sb * 4 + group / 2) * AB;
-                    const uint2* q;
                     if constexpr (FLAT) {
                         // A scalar activation base plus two byte offsets per lane. Keep
                         // the compiler from rebuilding 64-bit pointers for each group.
+                        const int block = (sb * 4 + group / 2) * AB;
                         uint32_t qo = boff[nt] + block + (group % 2) * 32 + hi * 8;
                         uint32_t ds = boff[nt] + block + (group % 2) * 4;
                         asm("" : "+v"(qo), "+v"(ds));
-                        q = reinterpret_cast<const uint2*>(act + qo);
+                        const auto* q = reinterpret_cast<const uint2*>(act + qo);
                         dx[nt] = *reinterpret_cast<const float*>(act + ds + 64);
+                        b0[nt] = nw_v(q[0]); b1[nt] = nw_v(q[2]);
                     } else {
-                        const uint8_t* p = brow[nt] + block;
-                        q = reinterpret_cast<const uint2*>(p + (group % 2) * 32 + hi * 8);
+                        const uint8_t* p = brow[nt] + (sb * 4 + group / 2) * AB;
+                        const auto* q = reinterpret_cast<const uint2*>(p + (group % 2) * 32 + hi * 8);
+                        b0[nt] = nw_v(q[0]); b1[nt] = nw_v(q[2]);
                         dx[nt] = reinterpret_cast<const float*>(p + 64)[group % 2];
                     }
-                    b0[nt] = nw_v(q[0]); b1[nt] = nw_v(q[2]);
                 }
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
