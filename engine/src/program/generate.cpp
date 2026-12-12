@@ -2120,7 +2120,7 @@ static strata::core::GpuPauseIdle g_gpu_pause_idle;
 /// --conversation-spill-persist keeps across restarts).  Only an engine of the same identity reads an image back, and
 /// STRATA_VERSION stays the same across this fork's builds: bump this with every engine change (AGENTS.md), so a new build
 /// never restores an image an older one wrote.  Not in --version or the READY line (setup and the server read those).
-constexpr const char* kForkRev = "rx9060.27";
+constexpr const char* kForkRev = "rx9060.28";
 constexpr int64_t kVramSafeMib =
 #ifdef _WIN32
     1024;   // WDDM pages instead of failing (docs/DETAILS.md, the sysmem fallback): the line #2065 fell below
