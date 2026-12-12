@@ -1,5 +1,6 @@
 // gfx1200 q4_lite. Link the engine libraries, exercise the actual launchers.
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/quant/types.hpp"
 #include <cuda_runtime.h>
@@ -33,6 +34,43 @@ static void compare(const char* name, const void* a, const void* b, size_t bytes
     }
     std::printf("%s: %zu of %zu bytes differ\n", name, diff, bytes);
     if (diff) std::exit(1);
+}
+
+static void scores(int nq, int pos) {
+    const auto s = K::qsa_real_shapes();
+    const int reach = (pos + nq) / 4 + 1, stride = reach + 13;
+    std::vector<int32_t> steps(nq * K::kStepCount);
+    for (int i = 0; i < nq; ++i) K::qsa_step_fill(steps.data() + i * K::kStepCount, pos + i, s);
+    std::vector<float> keys(reach * 128), queries(nq * 512);
+    for (auto& v : keys) v = std::uniform_real_distribution<float>(-2, 2)(rng);
+    for (auto& v : queries) v = std::uniform_real_distribution<float>(-2, 2)(rng);
+    std::fill_n(queries.begin(), 512, 0.f);
+    auto* ds = upload(steps);
+    auto *dk = upload(keys), *dq = upload(queries), *dead = upload(std::vector<float>(128));
+    std::vector<float> result[2];
+    for (int v = 0; v < 2; ++v) {
+        setenv("STRATA_PF_SCORE16", v ? "1" : "0", 1);
+        const float sentinel = v ? -2.f : -1.f;
+        result[v].assign(nq * stride, sentinel);
+        auto* out = upload(result[v]);
+        if (!K::qsa_block_scores_tc(dk, dead, dq, ds, nq, stride, s, out, nullptr, reach)) std::exit(2);
+        ck(cudaMemcpy(result[v].data(), out, result[v].size() * sizeof(float), cudaMemcpyDeviceToHost));
+        ck(cudaFree(out));
+        for (int i = 0; i < nq; ++i) {
+            const int last = steps[i * K::kStepCount + K::kStepNBid];
+            for (int j = last + 1; j < stride; ++j) {
+                auto& pad = result[v][i * stride + j];
+                if (pad != sentinel) std::exit(3);
+                pad = 0;
+            }
+        }
+    }
+    if (std::memcmp(result[0].data(), result[1].data(), result[0].size() * sizeof(float))) {
+        std::fprintf(stderr, "score mismatch at position %d, %d queries\n", pos, nq);
+        std::exit(1);
+    }
+    std::printf("scores at %d, %d queries: identical\n", pos, nq);
+    ck(cudaFree(ds)); ck(cudaFree(dk)); ck(cudaFree(dq)); ck(cudaFree(dead));
 }
 
 static void attention(int nq, int cells, bool holes) {
@@ -151,6 +189,12 @@ int main() {
     cudaDeviceProp device;
     ck(cudaGetDeviceProperties(&device, 0));
     if (std::strncmp(device.gcnArchName, "gfx1200", 7) != 0) return 2;
+    setenv("STRATA_SELECT_WMMA", "1", 1);
+    setenv("STRATA_SELECT_ALT_MIN_TOKENS", "0", 1);
+    scores(17, 0);
+    scores(113, 1016);
+    scores(256, 27000);
+    scores(251, 105000);
     setenv("STRATA_HIP_WMMA", "1", 1);
     setenv("STRATA_PA_FAST", "0", 1);
     setenv("STRATA_PA_TRIM", "2", 1);

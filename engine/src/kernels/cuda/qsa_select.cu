@@ -792,7 +792,7 @@ typedef short sel_s8 __attribute__((ext_vector_type(SEL_KL)));
 typedef float sel_f8 __attribute__((ext_vector_type(8)));
 typedef uint32_t sel_u4 __attribute__((ext_vector_type(SEL_KL / 2)));
 constexpr int WQT = 16;                    // queries per CTA (the N of one WMMA)
-constexpr int WITER = 4;                   // key tiles per warp (the CTA covers 4 warps * WITER * 16 blocks)
+constexpr int WBLOCKS = 256;               // key blocks per workgroup
 constexpr int WQS = IDX_DIM + 8;           // bf16 elements per LDS row: 272 bytes, conflict-free 16-byte reads
 
 __device__ __forceinline__ sel_f8 wmma_bf16(const sel_s8& a, const sel_s8& b, const sel_f8& c) {
@@ -820,7 +820,10 @@ __device__ __forceinline__ uint32_t pack_bf16x2(uint32_t a, uint32_t b) {   // l
 #endif
 }
 
-__global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __restrict__ pooled,
+// The 52 KiB query tile limits residency. On gfx1200 try all 16 key tiles
+// concurrently instead of four serial rounds. Each dot keeps its own wave.
+template<int Waves>
+__global__ void __launch_bounds__(32 * Waves) block_scores_wmma_kernel(const float* __restrict__ pooled,
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
                                                                 int64_t max_blocks, int64_t reach,
@@ -829,7 +832,7 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
     __shared__ int s_nbid[WQT];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
     const int64_t q0 = (int64_t) blockIdx.y * WQT;
-    for (int i = t; i < WQT * IDX_HEADS * IDX_DIM / 4; i += 128) {
+    for (int i = t; i < WQT * IDX_HEADS * IDX_DIM / 4; i += 32 * Waves) {
         const int row = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
         const int qr = row / IDX_HEADS, h = row % IDX_HEADS;
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -849,8 +852,9 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
     for (int i = 0; i < WQT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
     const int64_t qi = q0 + l16;
     const int nb_q = s_nbid[l16];
-    for (int it = 0; it < WITER; ++it) {
-        const int64_t b0 = (((int64_t) blockIdx.x * WITER + it) * 4 + warp) * 16;
+    constexpr int iterations = WBLOCKS / (Waves * 16);
+    for (int it = 0; it < iterations; ++it) {
+        const int64_t b0 = (((int64_t) blockIdx.x * iterations + it) * Waves + warp) * 16;
         if (b0 >= reach || b0 >= hi_nbid) break;          // warp-uniform; later tiles start higher
         const int64_t row = b0 + l16;
         const bool rv = row < hi_nbid && row < max_blocks;
@@ -3461,9 +3465,16 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     if (!wmma_on || !sel_gfx12_device()) return false;
     {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-        const int64_t per = (int64_t) 4 * WITER * 16;
-        const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
-        block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        const dim3 grid((unsigned) ((reach + WBLOCKS - 1) / WBLOCKS), (unsigned) ((nq + WQT - 1) / WQT));
+#if defined(STRATA_RX9060_Q4)
+        const char* wide = std::getenv("STRATA_PF_SCORE16");
+        if (wide && std::strcmp(wide, "1") == 0) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) std::fprintf(stderr, "qsa select: STRATA_PF_SCORE16 on (16 waves per query tile)\n");
+            block_scores_wmma_kernel<16><<<grid, 512, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        } else
+#endif
+            block_scores_wmma_kernel<4><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
         block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
