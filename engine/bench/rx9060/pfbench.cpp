@@ -1,5 +1,7 @@
 // gfx1200 q4_lite. Link the engine libraries, exercise the actual launchers.
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/prefill/moe_fused_iq.hpp"
+#include "strata/quant/types.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <bit>
@@ -84,6 +86,67 @@ static void attention(int nq, int cells, bool holes) {
     ck(cudaFree(out[0])); ck(cudaFree(out[1]));
 }
 
+// One grouping for both launches. The expert ordering in group() need not be deterministic.
+static void experts(int type, int tokens) {
+    namespace F = strata::prefill::fused;
+    constexpr int ne = 32, k = 8, n = 2048, ff = 512;
+    const int rows = tokens * k;
+    if (!F::native_supported(type, type)) std::exit(4);
+    F::NativeGeom g{type, type, strata::quant::row_bytes(type, n), strata::quant::row_bytes(type, ff)};
+    g.up_off = ff * g.gu_row;
+    g.down_off = 2 * g.up_off;
+    const size_t bytes = g.down_off + n * g.d_row;
+    std::vector<uint8_t> blobs(ne * bytes);
+    for (auto& x : blobs) x = rng();
+    for (size_t j = 0; j < blobs.size(); j += strata::quant::type_info(strata::quant::Type(type))->bytes) {
+        const uint16_t d = 0x1000 + (rng() & 0x7ff);
+        std::memcpy(&blobs[j], &d, 2);
+    }
+    auto* weights = upload(blobs);
+    std::vector<int> ids(rows);
+    for (int t = 0; t < tokens; ++t) {
+        // One common expert spans multiple partitions. The last is empty.
+        ids[t * k] = 0;
+        for (int j = 1; j < k; ++j) ids[t * k + j] = 1 + (t * 7 + j) % (ne - 2);
+    }
+    auto* di = upload(ids);
+    int *slot, *src;
+    void *scratch, *xa;
+    ck(cudaMalloc(&scratch, F::group_bytes(rows, ne)));
+    ck(cudaMalloc(&slot, rows * sizeof(int)));
+    ck(cudaMalloc(&src, rows * sizeof(int)));
+    ck(cudaMalloc(&xa, F::act_bytes(tokens, n)));
+    std::vector<float> x(tokens * n);
+    for (auto& v : x) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    std::fill_n(x.begin(), n, 0.f);
+    auto* dx = upload(x);
+    F::group(di, rows, k, ne, scratch, slot, src, nullptr);
+    F::quantize_act_native(dx, tokens, n, xa, nullptr);
+    const size_t hb = F::act_bytes(rows, ff), db = size_t(rows) * n * sizeof(float);
+    void* h[2];
+    float* down[2];
+    for (int v = 0; v < 2; ++v) {
+        setenv("STRATA_PF_W11_FLAT", v ? "1" : "0", 1);
+        ck(cudaMalloc(&h[v], hb));
+        ck(cudaMalloc(&down[v], db));
+        ck(cudaMemset(h[v], v ? 0x55 : 0xaa, hb));
+        ck(cudaMemset(down[v], v ? 0x55 : 0xaa, db));
+        for (int e = 0; e < ne; e += 13) {
+            F::Batch b;
+            b.e0 = e; b.e1 = std::min(e + 13, ne);
+            for (int j = e; j < b.e1; ++j) b.blob[j - e] = weights + j * bytes;
+            F::experts_native(b, g, ne, rows, scratch, xa, src, h[v], down[v], nullptr);
+        }
+        ck(cudaDeviceSynchronize());
+    }
+    std::printf("type %d, %d tokens\n", type, tokens);
+    compare("gate/up codes, scales and sums", h[0], h[1], hb);
+    compare("down", down[0], down[1], db);
+    ck(cudaFree(h[0])); ck(cudaFree(h[1])); ck(cudaFree(down[0])); ck(cudaFree(down[1]));
+    ck(cudaFree(di)); ck(cudaFree(src)); ck(cudaFree(slot)); ck(cudaFree(weights));
+    ck(cudaFree(scratch)); ck(cudaFree(xa)); ck(cudaFree(dx));
+}
+
 int main() {
     cudaDeviceProp device;
     ck(cudaGetDeviceProperties(&device, 0));
@@ -94,4 +157,9 @@ int main() {
     setenv("STRATA_PA_RPF", "1", 1);
     attention(113, 32768, true);
     attention(513, 105000, false);
+    setenv("STRATA_PF_FUSED", "1", 1);
+    setenv("STRATA_PF_FUSED_IQD", "1", 1);
+    setenv("STRATA_PF_W11_V2", "1", 1);
+    for (int type : {16, 17, 18, 21, 22})
+        for (int t : {31, 533, 1827}) experts(type, t);
 }
