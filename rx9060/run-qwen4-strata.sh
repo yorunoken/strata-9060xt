@@ -95,6 +95,8 @@
 # New Codex desktop chats: STRATA_CACHE_ROOT_SYSTEM=1 (engine) makes the root checkpoint cover the client's system prompt,
 # not only Qwen4's own opening turn (effort + tools: 7,242 tokens, all a new chat reused), and STRATA_HOIST_CHAT_DIR=1
 # (server, serve/frontend.py) keeps each chat's folder out of that block ($CHAT_DIR, said in a note after it).
+# STRATA_CACHE_MESSAGE_BOUNDARY=1 (2026-12-13) also keeps a checkpoint where the last message starts: editing it right after a cold read
+# of a long chat reads the new message only (182k chat: 5.1 -> 0.5 s; rx9060/jumpback.py). Every later jump was already that fast.
 # Pictures are on, up to 2048 image tokens each. VISION_GPU=1 (default, 2026-12-13): 500 new picture tokens or more (about a 720p
 # picture) go to the GPU reader, which borrows ~2 GiB of the expert cache for the encode and gives it back before the prompt is read;
 # smaller ones stay on the CPU reader. A 1080p turn 17.3 -> 4.4 s (NOTES.md "The picture reader borrows the cache"). VISION_GPU=0:
@@ -205,7 +207,7 @@ export STRATA_VERIFY_DEVICE_HITS=${STRATA_VERIFY_DEVICE_HITS:-1} STRATA_MMVQ_ROW
     STRATA_HCD_EXACT=${STRATA_HCD_EXACT:-1} STRATA_HC_UPMIX=${STRATA_HC_UPMIX:-1} STRATA_VERIFY_QDEDUP=${STRATA_VERIFY_QDEDUP:-1} \
     STRATA_RHP_FUSE=${STRATA_RHP_FUSE:-1} STRATA_ROWS_COMBINE=${STRATA_ROWS_COMBINE:-1} \
     STRATA_LDS_DOWN_IQ2=${STRATA_LDS_DOWN_IQ2:-1} STRATA_FUSE_CONVAB=${STRATA_FUSE_CONVAB:-1} \
-    STRATA_HOIST_CHAT_DIR=${STRATA_HOIST_CHAT_DIR:-1} STRATA_CACHE_ROOT_SYSTEM=${STRATA_CACHE_ROOT_SYSTEM:-1} \
+    STRATA_HOIST_CHAT_DIR=${STRATA_HOIST_CHAT_DIR:-1} STRATA_CACHE_ROOT_SYSTEM=${STRATA_CACHE_ROOT_SYSTEM:-1} STRATA_CACHE_MESSAGE_BOUNDARY=${STRATA_CACHE_MESSAGE_BOUNDARY:-1} \
     STRATA_PF_FUSED_IQD=${STRATA_PF_FUSED_IQD:-1} STRATA_IO_PREFETCH=${STRATA_IO_PREFETCH-0} STRATA_SELECT_ALT_MIN_TOKENS=${STRATA_SELECT_ALT_MIN_TOKENS-0} STRATA_QSA_ROWS=${STRATA_QSA_ROWS:-1} \
     STRATA_HIPBLASLT_TUNING=${STRATA_HIPBLASLT_TUNING-$here/gfx1200-hipblaslt-100401.txt} \
     STRATA_PF_W11_V2=${STRATA_PF_W11_V2:-1} STRATA_TOPK_SPLIT_HIP=${STRATA_TOPK_SPLIT_HIP:-1}
