@@ -83,6 +83,8 @@
   "drawer.short": "Einstellungen",
   "drawer.showThinking": "Denken anzeigen",
   "drawer.showThinkingNote": "aufgeklappt, solange es schreibt",
+  "drawer.system": "Systemprompt",
+  "drawer.systemNote": "leer = keiner",
   "drawer.temperature": "Temperatur",
   "drawer.temperatureNote": "0 = immer das wahrscheinlichste Wort (exakt, wiederholbar)",
   "drawer.thinkHigh": "gründlich (Standard)",

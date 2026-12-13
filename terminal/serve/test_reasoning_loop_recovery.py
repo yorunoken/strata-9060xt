@@ -207,6 +207,62 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertFalse(service.status['busy'])
         self.assertEqual(service.live_reqs, {})
 
+    def run_wrap(self, thought, answer='Complete solution.'):
+        engine = RecordingEngine(self.tok, [thought, answer])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery = "wrap"
+        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        return engine, service, events
+
+    def test_wrap_mode_closes_a_decision_loop_and_keeps_the_prefix(self):
+        """Qwen4 at 157k tokens (2026-12-08): "OK." / "Executing." / "Let me run it." for 24k tokens until the budget."""
+        from serve.server import REASONING_WRAP_UP
+        loop = 'The fix is clear: run tsc on the test file.\n' + 'OK.\nExecuting.\nLet me run it.\nRunning.\n' * 400
+        engine, service, events = self.run_wrap(loop)
+        self.assertEqual(len(engine.calls), 2)
+        first, second = engine.calls[0][0], engine.calls[1][0]
+        wrap = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
+        self.assertEqual(second[:len(first)], first)                # the same prompt, never spliced
+        self.assertEqual(second[-len(wrap):], wrap)                 # what it wrote, then the budget's wrap-up
+        self.assertEqual(second[len(first):-len(wrap)], self.tok.encode(loop)[:len(second) - len(first) - len(wrap)])
+        self.assertLess(len(second) - len(first), len(self.tok.encode(loop)) // 2)   # well before the loop's end
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Complete solution.')
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertEqual(service.history[-1]['reasoning_recoveries'], 1)
+
+    def test_wrap_mode_on_qwen4_writes_its_templates_wrap_up(self):
+        from serve import qwen4_dialect
+        loop = 'OK.\nExecuting.\nLet me run it.\nRunning.\n' * 400
+        engine = RecordingEngine(self.tok, [loop, 'Complete solution.'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery, service.family = "wrap", "qwen4"
+        list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        wrap = self.tok.encode(qwen4_dialect.REASONING_WRAP_UP, parse_special=True)   # the loop's lines end in a newline: no blank line first
+        self.assertEqual(engine.calls[1][0][-len(wrap):], wrap)
+        self.assertEqual(self.tok.decode(engine.calls[1][0][-len(wrap) - 1:-len(wrap)]), '\n')
+
+    def test_wrap_mode_closes_a_passage_loop(self):
+        engine, service, events = self.run_wrap(self.loop)
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertGreaterEqual(service.history[-1]['reasoning_repeat_coverage'], .25)
+
+    def test_wrap_mode_leaves_code_drafts_alone(self):
+        """The passage rule on all of the text reads a code block drafted again and again as a loop; "wrap" reads prose."""
+        from serve.server import reasoning_loop_seen
+        code = ('```ts\nconst words = t.raw("multiplayer.player") as Record<string, string>;\n'
+                'for (const [key, value] of Object.entries(words)) { out[key] = value.trim(); }\n```\n')
+        drafts = ''.join(f'Draft {i}: the cast moves to line {i + 40}, so the keys stay typed.\n' + code for i in range(60))
+        self.assertGreaterEqual(reasoning_repeat_coverage(drafts), .25)
+        self.assertFalse(reasoning_loop_seen(drafts)[0])
+        engine, service, events = self.run_wrap(drafts + 'Done.\n</think>\nThe fix.')
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+
     def test_natural_answer_with_shared_budget_and_preserved_prefix(self):
         engine, events = self.run_case(True)
         self.assertEqual(len(engine.calls), 2)

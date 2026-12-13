@@ -150,5 +150,37 @@ class ServiceHooks(Qwen4Family):
         self.assertEqual(svc.stop_ids, {248046})
 
 
+class WrapUp(Qwen4Family):
+    """#123 / #728 "wrap": a reply the thinking budget (or a loop) wrapped up comes back in the next prompt as the text the engine read, so the
+    next turn continues from the reply's end instead of reading it again (2026-12-08: 24k-token replies re-read at 157-230k)."""
+
+    CONTENT = "Arrays work with `t.raw`; plain objects do not."
+
+    def next_prompt(self, reasoning):
+        msgs = USER + [{"role": "assistant", "reasoning_content": reasoning, "content": self.CONTENT}, {"role": "user", "content": "Go on."}]
+        svc = object.__new__(server.Service)
+        svc.hy4, svc.template, svc.stop_ids, svc.family = False, self.ct, set(), "qwen4"
+        return svc.render_prompt(msgs, None, {"reasoning_effort": "xhigh"})
+
+    def test_the_wrap_up_comes_back_as_written(self):
+        for thought in ("Let me run it.\n\nOK.\n\n", "The keys stay typed.\n", "So the cast goes on line 40."):
+            written = thought + D.wrap_up(thought[-2:])                    # what the engine read: the thinking, the wrap-up, </think>
+            reasoning = written[:-len("</think>")]                          # what the client gets back as reasoning_content
+            self.assertIn("<|im_start|>assistant\n<think>" + written + self.CONTENT + "<|im_end|>", self.next_prompt(reasoning))
+
+    def test_the_shared_wrap_up_does_not_come_back(self):
+        from serve.server_parts.base import REASONING_WRAP_UP
+        thought = "Let me run it.\n\nOK.\n\n"
+        written = thought + REASONING_WRAP_UP                                   # "...\n</think>\n\n": the template trims both sides
+        reasoning = written.split("</think>")[0]
+        self.assertNotIn("<think>" + written + self.CONTENT, self.next_prompt(reasoning))
+
+    def test_a_blank_line_only_when_the_thinking_did_not_end_one(self):
+        self.assertEqual(D.wrap_up("t."), "\n\n" + D.REASONING_WRAP_UP)
+        self.assertEqual(D.wrap_up(".\n"), D.REASONING_WRAP_UP)
+        self.assertEqual(D.wrap_up("\n\n"), D.REASONING_WRAP_UP)
+        self.assertEqual(D.wrap_up(""), "\n\n" + D.REASONING_WRAP_UP)
+
+
 if __name__ == "__main__":
     unittest.main()
