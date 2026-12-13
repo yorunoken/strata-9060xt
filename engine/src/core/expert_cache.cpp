@@ -2,16 +2,15 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
 
-// #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
-// the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-#define STRATA_EC_NO_VMM 1
-#endif
-
 #include <thread>
 #include <mutex>
 #include <cuda_runtime.h>
-#if !defined(STRATA_EC_NO_VMM)
+
+// Windows HIP can corrupt mapped ranges. The gfx906 compatibility build does not define STRATA_USE_HIP.
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || \
+    (defined(STRATA_USE_HIP) && (!defined(__linux__) || defined(_WIN32) || HIP_VERSION_MAJOR < 6))
+#define STRATA_EC_NO_VMM 1
+#elif !defined(STRATA_USE_HIP)
 #include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
 #endif
 
@@ -323,7 +322,47 @@ bool (*refuse_segment_call)(const char* call, int64_t seg) = nullptr;
 // ---- #533: the segmented arena (--vram-elastic).  The driver API's virtual memory functions, looked up through the
 // runtime (no link against the driver library): one address range for the whole arena, backed by physical segments,
 // and the tail's segments unmapped / mapped again later.  Nothing here runs unless a segment size was set.
-#if !defined(STRATA_EC_NO_VMM)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_EC_NO_VMM)
+namespace {
+// Match the arena's address and handle storage, converting to HIP pointers only at the API boundary.
+using CUdeviceptr = uintptr_t;
+using CUmemGenericAllocationHandle = hipMemGenericAllocationHandle_t;
+constexpr hipError_t CUDA_SUCCESS = hipSuccess;
+struct Vmm {
+    hipError_t unmap(uintptr_t va, size_t bytes) const { return hipMemUnmap((void*) va, bytes); }
+    hipError_t release(hipMemGenericAllocationHandle_t h) const { return hipMemRelease(h); }
+    hipError_t address_free(uintptr_t va, size_t bytes) const { return hipMemAddressFree((void*) va, bytes); }
+};
+constexpr Vmm vmm() { return {}; }
+
+bool map_segment(const Vmm&, int dev, uintptr_t va, size_t bytes, unsigned long long& handle) {
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.requestedHandleType = hipMemHandleTypeNone;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = dev;
+    hipMemGenericAllocationHandle_t h = nullptr;
+    // One allocation per segment. vmm_granularity() is the alignment, not the allocation size.
+    if (hipMemCreate(&h, bytes, &prop, 0) != hipSuccess) return false;
+    if (hipMemMap((void*) va, bytes, 0, h, 0) != hipSuccess) {
+        (void) hipMemRelease(h);
+        return false;
+    }
+    hipMemAccessDesc access{};
+    access.location = prop.location;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    if (hipMemSetAccess((void*) va, bytes, &access, 1) != hipSuccess) {
+        (void) hipMemUnmap((void*) va, bytes);
+        (void) hipMemRelease(h);
+        return false;
+    }
+    handle = (uintptr_t) h;
+    return true;
+}
+}  // namespace
+
+static bool segmented_supported() { return vmm_available(); }
+#elif !defined(STRATA_EC_NO_VMM)
 namespace {
 struct Vmm {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
@@ -399,9 +438,7 @@ bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned l
     return true;
 }
 }  // namespace
-#endif
 
-#if !defined(STRATA_EC_NO_VMM)
 // the driver and this GPU offer the virtual memory functions the segmented arena needs (the check open_segmented makes first)
 static bool segmented_supported() {
     const Vmm& v = vmm();
@@ -415,10 +452,18 @@ static bool segmented_supported() {
 bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 #if defined(STRATA_EC_NO_VMM)
     (void) want;
-    err = "ExpertCache: --vram-elastic (a segmented expert cache) is CUDA-only for now";
+    err = "ExpertCache: --vram-elastic (a segmented expert cache) needs virtual memory management on CUDA or Linux HIP";
     return false;
 #else
     const Vmm& v = vmm();
+#if defined(STRATA_USE_HIP)
+    int dev = 0;
+    const uint64_t g = vmm_granularity();
+    if (g == 0 || hipGetDevice(&dev) != hipSuccess) {
+        err = "ExpertCache: --vram-elastic needs HIP virtual memory management";
+        return false;
+    }
+#else
     int dev = 0, supported = 0;
     CUdevice cu = 0;
     if (!v.ok || cudaGetDevice(&dev) != cudaSuccess || v.device_get(&cu, dev) != CUDA_SUCCESS ||
@@ -435,10 +480,18 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         return false;
     }
     const uint64_t g = (uint64_t) gran;
+#endif
     const uint64_t total = (want + g - 1) / g * g;
     seg_ = (int64_t) (((uint64_t) seg_req_ + g - 1) / g * g);
+#if defined(STRATA_USE_HIP)
+    void* addr = nullptr;
+    const hipError_t status = hipMemAddressReserve(&addr, (size_t) total, 0, nullptr, 0);
+    const CUdeviceptr va = (uintptr_t) addr;
+    if (status != hipSuccess) {
+#else
     CUdeviceptr va = 0;
     if (v.reserve(&va, (size_t) total, 0, 0, 0) != CUDA_SUCCESS) {
+#endif
         err = "ExpertCache: cannot reserve the address range of the segmented expert cache";
         return false;
     }
@@ -468,15 +521,15 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 void ExpertCache::release_segmented() {
 #if !defined(STRATA_EC_NO_VMM)
     const Vmm& v = vmm();
-    if (base_ != nullptr) cudaDeviceSynchronize();
+    if (base_ != nullptr) (void) cudaDeviceSynchronize();
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     for (size_t i = 0; i < segs_.size(); ++i)
         if (segs_[i] != 0) {
             // a handle past mapped_segs_ is one a shrink unmapped and the driver did not take back: released only
-            if (i < (size_t) mapped_segs_) v.unmap(va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i]);
-            v.release((CUmemGenericAllocationHandle) segs_[i]);
+            if (i < (size_t) mapped_segs_) (void) v.unmap(va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i]);
+            (void) v.release((CUmemGenericAllocationHandle) segs_[i]);
         }
-    if (base_ != nullptr && reserved_ > 0) v.address_free(va, (size_t) reserved_);
+    if (base_ != nullptr && reserved_ > 0) (void) v.address_free(va, (size_t) reserved_);
 #endif
     segs_.clear();
     seg_size_.clear();
@@ -552,7 +605,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 #else
     const Vmm& v = vmm();
     int dev = 0;
-    cudaGetDevice(&dev);
+    (void) cudaGetDevice(&dev);
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     int64_t at = mapped_bytes();
     while (mapped_segs_ < (int64_t) segs_.size() && at + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
@@ -779,49 +832,50 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
-    return residency_[(size_t) (layer * n_expert_ + expert)];
+    const int32_t slot = residency_[(size_t) (layer * n_expert_ + expert)];
+    return slot < live_slots_ ? slot : kNotResident;
 }
 
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (sealed_) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
-    if (residency_[at] != kNotResident) return residency_[at];
+    if (residency_[at] != kNotResident) return slot_of(layer, expert);
     // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
     // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
     if (per_layer_) {
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
+        if ((int64_t) layer_next_[(size_t) layer] >= std::min(hi, live_slots_)) return kNotResident;   // this layer's quota is full
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
     }
-    if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
+    if (next_free_ >= live_slots_) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    if (slot < 0 || slot >= live_slots_) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    if (slot < 0 || slot >= live_slots_) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 size_t ExpertCache::slot_capacity(int32_t slot) const {
-    if (slot < 0 || slot >= slots_) return 0;
+    if (slot < 0 || slot >= live_slots_) return 0;
     return (size_t) slot_room(slot);
 }
 
 bool ExpertCache::scrub_loan_boundary(int32_t first_lent_slot, std::string& err, void* stream) {
-    if (first_lent_slot < 0 || first_lent_slot >= slots_) return true;
+    if (first_lent_slot < 0 || first_lent_slot >= live_slots_) return true;
     uint8_t* dst = device_slot(first_lent_slot);
     const size_t cap = slot_capacity(first_lent_slot);
     if (dst == nullptr || cap == 0) return true;
