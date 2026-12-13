@@ -1,6 +1,6 @@
 """Bench client for Strata's server. Timings come from the engine log's per-request line.
 usage: sbench.py PORT OUT LABEL SUITE...
-suites: turns (agent turns: short tool results on a 60k chat) | cold43 (fixed 43.6k first and warm) | oversize (a chat over the RAM park budget, a side request, its next turn) | cold16 (16k logits) | single16 (one 16384-token GPU chunk) | smoke | vision (VISION=1) | refuse | codexnew (the two newest Codex rollouts as new chats) | deep (DEEP=250000) | kl (klsrv.py first-token logprobs) | edit (whole-file code edits) | patch (the same as apply_patch diffs) | cold (COLD="4096 16384 30000", llama.cpp src/*.cpp as in qwen4-bench) | decode (REPS=2, 320 tokens, thinking off) | think (REPS=2, 1500 tokens, thinking on, default sampling)
+suites: turns (agent turns: short tool results on a 60k chat) | cold43 (fixed 43.6k first and warm) | oversize (a chat over the RAM park budget, a side request, its next turn) | cold16 (16k logits) | single16 (one 16384-token GPU chunk) | smoke | vision (VISION=1) | refuse | codexnew (the two newest Codex rollouts as new chats) | deep (DEEP=250000) | kl (klsrv.py first-token logprobs) | edit (whole-file code edits) | patch (the same as apply_patch diffs) | cold (COLD="4096 16384 30000", llama.cpp src/*.cpp as in qwen4-bench) | decode (REPS=2, 320 tokens, thinking off) | think (REPS=2, 1500 tokens, thinking on, default sampling) | betel (Betelgeuse's copy prompts, raw: batch127.sh's server copy only)
 One JSON line per request goes to OUT/requests.jsonl."""
 import glob, http.client, json, os, re, secrets, subprocess, sys, time
 from pathlib import Path
@@ -57,7 +57,7 @@ def vmstat():
     return {k: int(d[k]) for k in VM}
 
 
-def chat(suite, name, content, max_tokens, think=False, msgs=None, extra=None):
+def chat(suite, name, content, max_tokens, think=False, msgs=None, extra=None, raw=False):
     before = len(lines())
     pid = engine_pid()
     mem_start = cold_memory(pid) if suite == "cold43" and pid else None
@@ -66,14 +66,18 @@ def chat(suite, name, content, max_tokens, think=False, msgs=None, extra=None):
     if not think:   # think: thinking on and the server's own sampling (qwen4: temperature 1.0, top_p 0.95, top_k 20)
         body.update(temperature=0, chat_template_kwargs={"enable_thinking": False})
     body.update(extra or {})
+    if raw:   # the text itself as the prompt, no chat template (batch127.sh's server copy takes it for this model)
+        body = {"prompt": content, "n_predict": max_tokens, "temperature": 0}
     t0 = time.time()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3600)
-    conn.request("POST", "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    conn.request("POST", "/completion" if raw else "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     r = conn.getresponse()
     data = json.loads(r.read())
     wall = time.time() - t0
     if r.status != 200:
         raise SystemExit(f"HTTP {r.status}: {str(data)[:300]}")
+    if raw:
+        data = {"choices": [{"message": {"content": data["content"]}}]}
     p1, v1 = counters(pid), vmstat()
     for _ in range(50):
         got = lines()
@@ -165,6 +169,30 @@ def suite_think():
     for rep in range(int(os.environ.get("REPS", 2))):
         for k, q in THINK.items():
             chat("think", f"{k}#{rep}", q, 1500, think=True)
+
+
+# The prompts of Betelgeuse's tests/release-qualification/repro-gsq.py (MIT): its 195 t/s "coding" one is this text twice.
+QUICKSORT = """def quicksort(arr):
+    if len(arr) <= 1:
+        return arr
+    pivot = arr[len(arr)//2]
+    left = [x for x in arr if x < pivot]
+    middle = [x for x in arr if x == pivot]
+    right = [x for x in arr if x > pivot]
+    return quicksort(left) + middle + quicksort(right)
+
+# Example usage:
+print(quicksort([3,6,8,10,1,2,1]))
+"""
+
+
+def suite_betel():
+    """Betelgeuse's speed prompts: the quicksort copy (raw, 128 tokens, greedy) three times, then its two short chats."""
+    chat("betel", "warmup", "Describe a sustainable urban planning project.", 128, raw=True)
+    for i in range(3):
+        chat("betel", f"copy#{i}", QUICKSORT * 2, 128, raw=True)
+    for k, q in (("rust", "write a rust fibonacci sequence code"), ("mandela", "few words on nelson mandela")):
+        chat("betel", k, q, 512, think=True, extra={"temperature": 0})
 
 
 def suite_kldec():
@@ -283,6 +311,19 @@ def suite_storyn():
     for i in range(int(os.environ.get("STORY_N", 10))):
         chat("story", f"s{i}", None, int(os.environ.get("STORY_MAX", 500)), think=True,
              msgs=[sysm, {"role": "user", "content": f"Write a 2000-token short story about {topics[i % len(topics)]}."}])
+
+
+def suite_codeq():
+    """Coding questions on a long chat (storyn's shape, the code as the context): the STORY_CTX-token prefix (default 27000)
+    read once, then four tasks on it, CODEQ_MAX tokens each (default 900), thinking on, the server's sampling."""
+    src = "".join(open(f, errors="replace").read() for f in sorted(glob.glob("/home/yorunoken/Applications/AI/llama.cpp/src/*.cpp")))
+    sysm = {"role": "system", "content": f"[{secrets.token_hex(8)}]\n" + src[:int(int(os.environ.get("STORY_CTX", 27000)) * 3.3)]}
+    chat("codeq", "prefix", None, 16, think=True, msgs=[sysm, {"role": "user", "content": "Reply with OK."}])
+    for k, q in (("explain", "Explain how the LoRA adapter loading in this code works, step by step, naming the functions."),
+                 ("bugs", "Review the first file for bugs or missing checks. List each with the line it is on and a fix."),
+                 ("test", "Write C++ unit tests for three of the helper functions in this code."),
+                 ("refactor", "Pick the longest function here and rewrite it as smaller functions. Show the full new code.")):
+        chat("codeq", k, None, int(os.environ.get("CODEQ_MAX", 900)), think=True, msgs=[sysm, {"role": "user", "content": q}])
 
 
 def suite_turns():
@@ -415,6 +456,73 @@ def suite_kl2():
 def suite_klseq():   # klseq.py: top-20 logprobs at the prompt's end and 31 decode positions, 48 prompts
     import subprocess
     subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "klseq.py"), str(port), os.path.join(out, "klseq.json")], check=True)
+
+
+def suite_dist():
+    """Is the sampled text's distribution the same in two arms?  DIST_N (250) short replies to each of three prompts with the model's own
+    sampling; the texts go to OUT/dist.json, distcmp.py compares arms.  For speculative decoding's accept rule (STRATA_SPEC_PROB)."""
+    got = {}
+    for q in ["Name an animal and say one thing about it, in one short sentence.", "Write the first sentence of a story set at sea.",
+              "Give me a Python one-liner that does something useful. Code only."]:
+        got[q] = [chat_quiet(q, 20) for _ in range(int(os.environ.get("DIST_N", 250)))]
+        print(f"dist {q[:40]!r}: {len(set(got[q]))} different replies of {len(got[q])}", flush=True)
+    json.dump(got, open(os.path.join(out, "dist.json"), "w"))
+
+
+def post(body):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+    conn.request("POST", "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    r = conn.getresponse(); data = json.loads(r.read())
+    if r.status != 200:
+        raise SystemExit(f"HTTP {r.status}: {str(data)[:300]}")
+    return data["choices"][0]["message"]
+
+
+SAMPLED = dict(temperature=1.0, top_p=0.95, top_k=20)
+
+
+def chat_quiet(q, n):
+    return post(dict(SAMPLED, messages=[{"role": "user", "content": q}], max_tokens=n, chat_template_kwargs={"enable_thinking": False}))["content"]
+
+
+def suite_tools():
+    """Tool use with the model's own sampling, thinking on and off: the right call with the right arguments, then an answer that uses the
+    result.  TOOLS_N (4) rounds over 5 tasks."""
+    def fn(name, desc, **props):
+        return {"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "required": list(props),
+                "properties": {k: {"type": v} for k, v in props.items()}}}}
+    tools = [fn("get_weather", "Current weather in a city", city="string"), fn("read_file", "Read a text file", path="string"),
+             fn("run_shell", "Run a shell command and return its output", command="string"), fn("add_numbers", "Add two numbers", a="number", b="number")]
+    tasks = [("What's the weather in Ankara right now?", "get_weather", lambda a: "ankara" in a["city"].lower(), '{"temp_c": 37, "sky": "hazy"}', "37"),
+             ("Read /srv/app/config.toml and tell me which port it sets.", "read_file", lambda a: a["path"] == "/srv/app/config.toml", "host = \"::1\"\nport = 8437\n", "8437"),
+             ("Use the tool to add 48213 and 99172.", "add_numbers", lambda a: {int(a["a"]), int(a["b"])} == {48213, 99172}, "147385", "147"),
+             ("How many .py files are directly in /opt/tool? Use the shell.", "run_shell", lambda a: "/opt/tool" in a["command"], "23", "23"),
+             ("Show me the last 3 lines of /var/log/x.log.", None, lambda a: "/var/log/x.log" in json.dumps(a), "a1\nb2 timeout\nc3", "timeout")]
+    good = total = 0
+    for rep in range(int(os.environ.get("TOOLS_N", 4))):
+        for think in (False, True):
+            for q, want, args_ok, result, needle in tasks:
+                total += 1
+                base = dict(SAMPLED, tools=tools, max_tokens=1500, chat_template_kwargs={"enable_thinking": think})
+                msgs = [{"role": "user", "content": q}]
+                m = post(dict(base, messages=msgs)); calls = m.get("tool_calls") or []
+                why = ""
+                try:
+                    f = calls[0]["function"]
+                    if (want and f["name"] != want) or not args_ok(json.loads(f["arguments"])):
+                        why = f"call {f}"
+                except (IndexError, KeyError, ValueError, TypeError) as e:
+                    why = f"{type(e).__name__}: {str(m)[:160]}"
+                if not why:
+                    msgs += [{"role": "assistant", "content": m.get("content") or "", "tool_calls": calls[:1]},
+                             {"role": "tool", "tool_call_id": calls[0]["id"], "content": result}]
+                    a = post(dict(base, messages=msgs))
+                    if needle not in (a.get("content") or ""):
+                        why = f"answer {str(a)[:200]}"
+                good += not why
+                if why:
+                    print(f"tools think={think} {q[:30]!r}: {why}", flush=True)
+    print(f"tools {good}/{total}", flush=True)
 
 
 for s in sys.argv[4:]:

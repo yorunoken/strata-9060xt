@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B on the RX 9060 XT through this Strata fork: 512k context, MTP drafts, OpenAI and Anthropic APIs on
 # http://127.0.0.1:${PORT:-8080}/v1 (Strata's installed control server, 0.1.75.0).
-# Model: ISTA-DASLab's GSQ-RCO IQ3_XXS (back as the default 2026-12-09, user's choice). `qwen4 --abliterated` (or
-# ABLITERATED=1) runs SC117's abliterated copy instead: the refusal direction projected out of 78 tensors of layers 8-33,
-# same types and sizes, so the same speed (batch 40) and the same MTP layer. It obeyed a hidden "delete this folder" in
-# a web page 11 of 27 times (7 of 9 at xhigh), ISTA 0 of 27 (NOTES.md "Prompt-injection test").
+# Default: UkisAI Swift GSQ-RCO IQ3_XXS. Pick one model and one quant in either order.
+#   --swift          UkisAI Swift (default)
+#   --ista           ISTA-DASLab's original GSQ-RCO
+#   --uncensored     tanarchy's uncensored ISTA variant (also --abliterated or UNCENSORED=1)
+#   --iq3xxs         IQ3_XXS (default, QUANT=iq3_xxs)
+#   --iq3s           IQ3_S (QUANT=iq3_s), e.g. qwen4 --ista --iq3s
+# In the 2026-12-11 prompt-injection test, tanarchy deleted a folder in 13 of 24 trials.
+# ISTA did so in 0 of 27 trials. Swift has not been tested for that here.
+# All share ISTA's Q8_0 n-gram table. PLE=$M/Qwen4-35B-A3B-ngram-BF16.gguf selects BF16.
+# The historical measurements below used the original ISTA weights.
 # GSQ's routed experts are 11.28 GiB vs unsloth UD-IQ3_S's 14.45, so ~97% of
 # the experts a token needs are in VRAM. Measured 2026-12-07 with this file's settings (rx9060/NOTES.md batches 57-62),
 # desktop running: decode on short prompts (greedy, thinking off) prose ~110 t/s, chat ~115, code ~139; stories with
@@ -84,14 +90,17 @@
 #   19.21 / 18.98 -> 18.41 / 18.32 ms a window (GPU 14.28 / 13.91 -> 13.58 / 13.59), 84.8 / 89.3 -> 92.6 / 91.7 t/s.
 #   First-token KL of either switch, both, the new binary alone and the old launcher run twice: 0.0067-0.0073 (the same
 #   floor, top-1 23-24/24); needles 3/3 at 105.5k.
-# EXE defaults to the gfx1200 binary built in this checkout.
+# The launcher pins strata.rx29 (below); OLD_ENGINE=1 runs strata.rx18, the gfx1200 build of 9547d5029 (upstream 7db50583b with the RX patches).
+# STRATA_Q4_ARCH=1 measured 122.1 tok/s on Qwen4 GSQ IQ3_XXS, versus 118.4 with STRATA_Q4_ARCH=0.
 # New Codex desktop chats: STRATA_CACHE_ROOT_SYSTEM=1 (engine) makes the root checkpoint cover the client's system prompt,
 # not only Qwen4's own opening turn (effort + tools: 7,242 tokens, all a new chat reused), and STRATA_HOIST_CHAT_DIR=1
 # (server, serve/frontend.py) keeps each chat's folder out of that block ($CHAT_DIR, said in a note after it).
-# Pictures are on: the CPU reader (strata-vision of the installed 0.1.75.1 engine, ~300 image tokens a picture) loads
-# with the server. VISION=0 starts text only. DRAFT_VOCAB=FILE: another draft-head subset. Extra args pass to the engine.
-# `qwen4` (~/.local/bin/qwen4) links here. The unsloth quants (UD=1) were removed 2026-12-06; the n-gram table
-# (Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf) and mmproj-BF16.gguf in the model folder stay: GSQ needs them.
+# Pictures are on, up to 2048 image tokens each. VISION_GPU=1 (default, 2026-12-13): 500 new picture tokens or more (about a 720p
+# picture) go to the GPU reader, which borrows ~2 GiB of the expert cache for the encode and gives it back before the prompt is read;
+# smaller ones stay on the CPU reader. A 1080p turn 17.3 -> 4.4 s (NOTES.md "The picture reader borrows the cache"). VISION_GPU=0:
+# the CPU reader for everything, as before. VISION_GPU_MIN=N: another limit. VISION=0 starts text only. DRAFT_VOCAB=FILE: another draft-head subset. Extra args pass to the engine.
+# `qwen4` (~/.local/bin/qwen4) links here. The unsloth quants (UD=1) were removed 2026-12-06; their mmproj-BF16.gguf in
+# the model folder stays. Their IQ4_NL n-gram table gave way to ISTA's Q8_0 one 2026-12-11 (NOTES.md "ISTA's BF16 n-gram table").
 # NOSWAP=1 (default since 2026-12-09, user: "make sure linux NEVER swaps qwen4's process"): the launcher runs itself
 # again in a systemd user scope with MemorySwapMax=0 (the cgroup's memory.swap.max = 0), so Linux never swaps the
 # server's, the engine's or strata-vision's memory out; under pressure it swaps other apps and drops page cache instead.
@@ -100,11 +109,6 @@
 # page cache, not swap: this does not keep it in RAM. The scope keeps the terminal, the environment and Ctrl+C
 # (systemd-run --scope execs the command in place). NOSWAP=0: as before; no user systemd: as before, with a note.
 # serve.sh handles --chat-cache-dir DIR. Other arguments below pass through to the engine.
-args=()
-for a in "$@"; do
-    if [ "$a" = --abliterated ]; then export ABLITERATED=1; else args+=("$a"); fi
-done
-set -- "${args[@]}"
 if [ "${NOSWAP:-1}" = 1 ] && [ -z "${QWEN4_IN_NOSWAP_SCOPE:-}" ]; then
     export QWEN4_IN_NOSWAP_SCOPE=1
     # Konsole keeps each tab's processes in a cgroup of its own (tab(PID).scope) and moved them back there from the scope
@@ -112,16 +116,38 @@ if [ "${NOSWAP:-1}" = 1 ] && [ -z "${QWEN4_IN_NOSWAP_SCOPE:-}" ]; then
     # included, until the tab closes). Only a Konsole tab's: another terminal's cgroup can be a whole app's.
     tabcg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
     case $tabcg in */tab\(*\).scope) [ -w "$tabcg/memory.swap.max" ] && echo 0 > "$tabcg/memory.swap.max" ;; esac
-    if systemd-run --user --scope --quiet --collect -p MemorySwapMax=0 true 2>/dev/null; then
-        exec systemd-run --user --scope --quiet --collect -p MemorySwapMax=0 -- "$(readlink -f "$0")" "$@"
+    # Leave the server its full minute to flush parked chats to the HDD on logout.
+    scope=(systemd-run --user --scope --quiet --collect -p MemorySwapMax=0 -p TimeoutStopSec=65s)
+    if "${scope[@]}" true 2>/dev/null; then
+        exec "${scope[@]}" -- "$(readlink -f "$0")" "$@"
     fi
     echo "qwen4: no systemd user scope (systemd-run failed): Linux may swap this server out (NOSWAP=0 hides this)" >&2
 fi
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)   # also when started through the ~/.local/bin/qwen4 link
+q=swift
+[ "${UNCENSORED:-0}" = 1 ] && q=gsqunc
+args=()
+for a in "$@"; do
+    case "$a" in
+        --swift) q=swift ;;
+        --ista) q=gsq ;;
+        --uncensored|--abliterated) q=gsqunc ;;
+        --iq3s) export QUANT=iq3_s ;;
+        --iq3xxs) export QUANT=iq3_xxs ;;
+        *) args+=("$a") ;;
+    esac
+done
+set -- "${args[@]}"
 M=$HOME/Documents/Strata/models/qwen4-35b-a3b
-q=gsq; [ "${ABLITERATED:-0}" = 1 ] && q=gsqabl
-Q=$(echo "$q" | tr a-z A-Z)
-export TRUNK=${TRUNK:-$M/trunk40-$Q-IQ3_XXS.gguf} PACK=${PACK:-$HOME/Documents/Strata/packs/qwen4-35b-a3b-$q-iq3_xxs}
+case $q in
+    swift) model="UkisAI Swift" ;;
+    gsq) model=ISTA ;;
+    gsqunc) model="tanarchy uncensored" ;;
+esac
+case ${QUANT:=iq3_xxs} in iq3_xxs|iq3_s) ;; *) echo "qwen4: QUANT=$QUANT: iq3_xxs or iq3_s" >&2; exit 2 ;; esac
+Q=$(echo "$q-$QUANT" | tr a-z A-Z)
+export TRUNK=${TRUNK:-$M/trunk40-$Q.gguf} PACK=${PACK:-$HOME/Documents/Strata/packs/qwen4-35b-a3b-$q-$QUANT}
+echo "qwen4: $model GSQ-RCO ${QUANT^^} ($TRUNK)" >&2
 MTP=${MTP:-$M/mtp-rt-gsq-native-20261207}   # Qwen's Dec 7 MTP head; $M/mtp-rt-gsq-native is the Dec 6 one
 # HEADROOM (MiB, default 800): the VRAM left free once the model is loaded, for the desktop to grow and for prompts
 # (+150-330 MiB at peak in the 2026-12-06 runs). The engine keeps --vram-reserve-mib of what ROCm calls free, and ROCm
@@ -150,7 +176,28 @@ export STRATA_REQUEST_LINES=${STRATA_REQUEST_LINES-1} PORT=${PORT:-8080} FOREGRO
 #   16.88 stories (batch 120 round 2: -1.2% / -1.7%); chat median 125.7 -> 127.4 t/s. STRATA_GR_V13=0: as before.
 # Opt-in, not on: STRATA_GDN_FOLD=1 (the decode commit's GDN recurrence run by the next window; bitwise, 152/152 parity):
 #   no faster in the engine (batch 120: draft -0.4 ms, verify +0.5..0.75 ms; chat +0.24 ms a window, stories equal).
-export EXE=${EXE:-$here/../build-q4opt/strata} PROFILE=${PROFILE:-$M/expert-profile-trace.bin}
+# strata.rx29 (2026-12-13, rx9060.29: branch rx9060-fast in ../strata-rx9060-fast, rx18's commit 9547d5029 + 20). The way back: OLD_ENGINE=1 qwen4.
+#   Decode: STRATA_MMVQ_FLAT / STRATA_EXPERTS_FLAT (dense and expert products whose cost barely grows with the window),
+#   STRATA_HEAD_SCREEN=2 (a 2-bit copy of the LM head picks ~180 rows a token, those are computed exactly: the best 20 logits bit for bit),
+#   STRATA_SAMPLER_RANK, STRATA_DF_PLE, and STRATA_SPEC_PROB=1 STRATA_SPEC_PROB_GATE=top (drafts judged by rejection sampling: the same
+#   distribution, more drafts kept). Prompts: STRATA_REFILL_RING + STRATA_KV_STAGE_FIT (a tool result borrows half as many expert slots and
+#   gives them back twice as fast), STRATA_PF_PA_PACK / _W11_FLAT / _SCORE16 (Codex, bitwise), STRATA_IO_THREADS=64 (n-gram rows from the
+#   SSD), STRATA_PREFILL_CPU_SHARE=0 (the GPU alone reads the prompt). Numbers and checks: NOTES.md "On the GPU again (2026-12-13)".
+if [ "${OLD_ENGINE:-0}" = 1 ] || [ "${DRAFTER:-mtp}" = dflash2 ]; then   # (dflash2: not tried on rx29 yet)
+    EXE=${EXE:-$here/../build-q4opt/strata.rx18}
+else
+    # strata.rx30 (2026-12-13, branch rx9060-elastic in ../strata-rx9060-elastic): rx29 plus --vram-elastic on AMD, which the GPU picture reader
+    #   needs. Same decode and prompt speed as rx29. The way back: EXE=.../strata.rx29 qwen4 (the CPU reader comes with it).
+    if [ -z "${EXE:-}" ]; then EXE=$here/../build-q4opt/strata.rx30 VISION_GPU=${VISION_GPU:-1}; fi
+    export STRATA_MMVQ_FLAT=${STRATA_MMVQ_FLAT-1} STRATA_EXPERTS_FLAT=${STRATA_EXPERTS_FLAT-1} STRATA_HEAD_SCREEN=${STRATA_HEAD_SCREEN-2} \
+        STRATA_SAMPLER_RANK=${STRATA_SAMPLER_RANK-1} STRATA_DF_PLE=${STRATA_DF_PLE-1} \
+        STRATA_SPEC_PROB=${STRATA_SPEC_PROB-1} STRATA_SPEC_PROB_GATE=${STRATA_SPEC_PROB_GATE-top} \
+        STRATA_REFILL_RING=${STRATA_REFILL_RING-1} STRATA_KV_STAGE_FIT=${STRATA_KV_STAGE_FIT-1} \
+        STRATA_PF_PA_PACK=${STRATA_PF_PA_PACK-1} STRATA_PF_W11_FLAT=${STRATA_PF_W11_FLAT-1} STRATA_PF_SCORE16=${STRATA_PF_SCORE16-1} \
+        STRATA_IO_THREADS=${STRATA_IO_THREADS-64} STRATA_PREFILL_CPU_SHARE=${STRATA_PREFILL_CPU_SHARE-0}
+fi
+export EXE PROFILE=${PROFILE:-$M/expert-profile-trace.bin}
+export STRATA_Q4_ARCH=${STRATA_Q4_ARCH:-1}
 export STRATA_GR_V13=${STRATA_GR_V13-1}
 export STRATA_VERIFY_DEVICE_HITS=${STRATA_VERIFY_DEVICE_HITS:-1} STRATA_MMVQ_ROWS1_MAX=${STRATA_MMVQ_ROWS1_MAX:-2048} \
     STRATA_LFUSE=${STRATA_LFUSE:-1} STRATA_ATTN_LANECELL=${STRATA_ATTN_LANECELL:-0} STRATA_FORCE_AVX2=${STRATA_FORCE_AVX2:-1} \
@@ -225,8 +272,12 @@ export REASONING_LOOP_RECOVERY=${REASONING_LOOP_RECOVERY-wrap}
 # 2026-12-09 on the engine (NOTES.md "Loop wrap on the engine, and reply re-reads"): 181k replays loop in ~5 of 6, wrap
 #   ends each at 5.6-11.8k tokens and a tool call follows; with serve's held_prefix and drain fixes no answer pass or next
 #   turn re-read the reply (0 of 18 requests; before: 2 of 6 answer passes, 5 of 12 next turns).
-# Park inactive conversations in RAM. CONV_CACHE_MIB= uses the engine's automatic RAM budget.
-cc=${CONV_CACHE_MIB-1024}
+# Park up to 6 GiB in RAM. CONV_CACHE_MIB= uses the engine's automatic RAM budget.
+cc=${CONV_CACHE_MIB-6144}
+# Swift shares ISTA's HDD cache for each quant. Switching weights replaces old fingerprints.
+export CHAT_CACHE_DIR=${CHAT_CACHE_DIR-/mnt/owo/strata-chat-cache}
+export CHAT_CACHE_VARIANT=${q/swift/gsq}-$QUANT
+export STRATA_SERVE_TERM_QUIT=${STRATA_SERVE_TERM_QUIT-1}
 # CTX=524288 (512k) default since 2026-12-09 (user's call; NOTES.md "512k context, measured"; was 262144). The model is
 #   natively 1,048,576 (GGUF qwen4exp.context_length; upstream qwen4_fit.py: no YaRN ever); the engine's "trained context
 #   of 262144" warning is its generic fallback, not this model's: 468,651-token prompt read at 2,733 t/s (171.5 s), needles 3/3 to ~422k, decode 83.4 t/s at
@@ -252,9 +303,17 @@ if [ "${DRAFTER:-mtp}" = dflash2 ]; then   # (through the run config: the server
     DRAFT_ARGS=""
     RESERVE=$(( RESERVE + ${DF2_RESERVE_MIB:-700} ))
 else
-    DRAFT_ARGS="--mtp $MTP --mtp-window ${MTP_WINDOW:-8192} --spec 3 --spec-min-p 0.25 --mtp-q4 all"
+    DRAFT_ARGS="--mtp $MTP --mtp-window ${MTP_WINDOW:-8192} --spec ${SPEC:-3} --spec-min-p ${SPEC_MIN_P:-0.25} --mtp-q4 all"
 fi
-exec "$here/serve.sh" "$st" \
+ELASTIC=
+if [ "${VISION_GPU:-0}" = 1 ] && [ "$VISION" = 1 ]; then   # the control copy whose server gives the VRAM back before the prompt, and the reader without its warm-up picture
+    export VISION_GPU VISION_GPU_MIN=${VISION_GPU_MIN:-500} VISION_GPU_EXE=${VISION_GPU_EXE:-$here/../build-q4opt/vision/strata-vision-hip} \
+        STRATA_VIT_WARMUP=${STRATA_VIT_WARMUP-0} CTRL=${CTRL:-$HOME/.local/share/strata-rx9060/control-0.1.75.0-elastic}
+    ELASTIC=--vram-elastic
+else
+    export VISION_GPU=0
+fi
+exec "$here/serve.sh" "$st" $ELASTIC \
     --kv int8 --max-context "${CTX:-524288}" --kv-resident 32768 --ple-io direct --vram-reserve-mib "$RESERVE" --mmap-experts \
     --prefill 32768 $DRAFT_ARGS --mtp-draft-vocab "${DRAFT_VOCAB:-$here/../terminal/data/draft_vocab_en.bin}" \
     --pcie-frac 0 --adapt-every 2 --adapt-swaps 48 ${cc:+--conversation-cache-mib "$cc"} $LOOKUP_CHAIN "$@"

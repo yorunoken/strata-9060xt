@@ -129,3 +129,6 @@ node_modules/
 _tmp_audit/
 
 /.reports/
+
+# rocprofv3 counter dumps
+.rocprofv3/

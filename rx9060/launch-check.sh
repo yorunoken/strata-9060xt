@@ -6,9 +6,8 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/runs/$1; suites=$2
-export PORT=${PORT:-8098} STATE=$out FOREGROUND= SPILL_PERSIST=${SPILL_PERSIST-}
-# (persist off unless set: a test engine of another identity would empty the real chats kept on the SSD; with
-# SPILL_PERSIST=1 give it its own folder, EXTRA="--conversation-spill-dir DIR")
+# RAM only unless the benchmark supplies its own --chat-cache-dir.
+export PORT=${PORT:-8098} STATE=$out FOREGROUND= CHAT_CACHE_DIR=
 [ -e "$out/server.log" ] && { echo "run dir $out already has a server.log: pick a new name"; exit 1; }
 mkdir -p "$out"
 started_ns=$(date +%s%N)

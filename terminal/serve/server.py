@@ -399,7 +399,9 @@ def popen(what: str, args: list, role: str = "engine", **kw):
 
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
-ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+# The RX launcher can have several GiB of parked chats to write to an HDD on shutdown.
+ENGINE_QUIT_WAIT_S = 60 if os.environ.get("STRATA_SERVE_TERM_QUIT") == "1" else 20
+ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 5, 20
 
 
 def end_leftover_engines(exe: str) -> None:
@@ -3880,7 +3882,8 @@ class Vision:
                 pass
         for pipe in (proc.stdin, proc.stdout):
             if pipe is not None:
-                pipe.close()
+                with contextlib.suppress(BrokenPipeError):  # SIGTERM may have already stopped the vision reader
+                    pipe.close()
         self.stopped = True
 
     def shutdown(self):

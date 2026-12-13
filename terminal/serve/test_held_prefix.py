@@ -88,6 +88,33 @@ class HeldPrefix(unittest.TestCase):
         self.assertEqual(out[:len(long)], list(long))
         self.assertEqual(self.tok.decode(out), text)
 
+    def test_a_short_split_cannot_displace_a_longer_exact_match(self):
+        canon = self.tok.encode("p!:continued")
+        split = self.stream("p", list(b"!:x"))
+        for exact in (array("i", canon[:-1]), array("i", canon[:-1] + [END])):
+            for streams in ([exact, split], [split, exact]):
+                self.assertIs(held_prefix(self.tok, canon, streams), canon)
+
+    def test_compare_text_reached_even_when_a_split_adds_tokens(self):
+        canon = self.tok.encode("p!:!:!:ok")
+        exact = array("i", canon[:-1])
+        split = self.stream("p", list(b"!:!:!:x"))
+        self.assertIs(held_prefix(self.tok, canon, [exact, split]), canon)
+
+    def test_comparison_stops_at_the_first_different_text(self):
+        class CountingTok(Tok):
+            calls = 0
+
+            def token_bytes(self, i):
+                self.calls += 1
+                return super().token_bytes(i)
+
+        tok = CountingTok()
+        canon = tok.encode("p!:" + "a" * 5000)
+        other = self.stream("p", list(b"!x") + [97] * 5000)
+        self.assertIs(held_prefix(tok, canon, [other]), canon)
+        self.assertLess(tok.calls, 10)
+
 
 class PlainProse(unittest.TestCase):
     tok = Tok()

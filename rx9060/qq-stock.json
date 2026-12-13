@@ -1,0 +1,24 @@
+{
+ "exe": "/home/yorunoken/Applications/AI/strata-rx9060/rx9060/../../strata-v0229/build-gfx1200/strata",
+ "args": [
+  "--pack",
+  "/home/yorunoken/Documents/Strata/packs/qwen4-35b-a3b-gsq-iq3_xxs",
+  "--native",
+  "/home/yorunoken/Documents/Strata/models/qwen4-35b-a3b/trunk40-GSQ-IQ3_XXS.gguf",
+  "--native-dense-gguf",
+  "/home/yorunoken/Documents/Strata/models/qwen4-35b-a3b/trunk40-GSQ-IQ3_XXS.gguf",
+  "--ple-gguf",
+  "/home/yorunoken/Documents/Strata/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+  "--expert-profile",
+  "/home/yorunoken/Documents/Strata/models/qwen4-35b-a3b/expert-profile-trace.bin",
+  "--ple-io",
+  "direct",
+  "--vram-reserve-mib",
+  "4000",
+  "--mmap-experts",
+  "--spec",
+  "3"
+ ],
+ "env": {},
+ "tokenizer": "/home/yorunoken/Documents/Strata/packs/qwen4-35b-a3b-gsq-iq3_xxs/tokenizer"
+}
