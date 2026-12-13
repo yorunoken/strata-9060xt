@@ -2892,6 +2892,8 @@ high priority (28 of 28 slow) or low priority (41 of 70) (patch not kept).
 
 The ~140 loose files are committed (three commits, local), and the engine branches (rx9060-fast, rx9060-elastic, rx9060-video) are merged into rx9060-iq3s: the main folder now has the engine
 the launcher runs. The loose tree's own Qwen4 DFlash2 port gave way to upstream's; it stays in commit 5ac314101. Tag rx9060-before-tidy = the state before. Nothing is pushed.
+tools/check on the merged tree, 2026-12-13: docs and snapshot pass; py-serve 2,861 pass, 1 fails; py-tools 2,737 pass, 3 fail. All four fail the same on untouched v0.2.29 here (test_telemetry_adl
+test_reader_choice, three in test_setup_amd: they expect a machine without this card or ROCm). Not run: cmake-cpu, the app's host-* steps (no node_modules).
 
 ### What next (ideas, 2026-12-13 morning; user: "do all of those things you recommend but prioritize video")
 
