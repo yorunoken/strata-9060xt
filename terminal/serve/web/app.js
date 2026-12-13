@@ -137,7 +137,7 @@ function syncThinkingUI() {
 }
 // the texts that depend on what this server offers: the empty chat's line and the attach button's hint
 function renderEmptyChat() {
-  $("attach-btn").title = health.images ? tr("composer.attachPictures", "Attach a text file or a picture (or drop it here)")
+  $("attach-btn").title = health.video ? tr("composer.attachVideos", "Attach a text file, a picture or a video (or drop it here)") : health.images ? tr("composer.attachPictures", "Attach a text file or a picture (or drop it here)")
                                         : tr("composer.attach", "Attach a text file (or drop it here). Pictures are not available with this model.");
   $("chat-empty-sub").textContent = tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model: health.model});
 }
@@ -1061,7 +1061,8 @@ function msgEl(m, i) {
       wrap.className = "msg-images";
       for (const im of m.images) {
         const shownSrc = im.url || (StrataHistory.validThumb(im.thumb) ? im.thumb : "");   // a stored preview only when it is one this page makes
-        if (shownSrc) { const img = document.createElement("img"); img.src = shownSrc; img.alt = im.name || tr("chat.image", "image"); wrap.appendChild(img); }  // the session keeps the original, a reloaded chat shows the small preview
+        if (im.video && im.url) { const v = document.createElement("video"); v.src = im.url; v.controls = true; wrap.appendChild(v); }
+        else if (shownSrc) { const img = document.createElement("img"); img.src = shownSrc; img.alt = im.name || tr("chat.image", "image"); wrap.appendChild(img); }  // the session keeps the original, a reloaded chat shows the small preview
         else { const c = document.createElement("span"); c.className = "chip"; c.innerHTML = icon("image", "st-icon st-icon--sm"); c.append(im.name || tr("chat.image", "image")); wrap.appendChild(c); }
       }
       el.appendChild(wrap);
@@ -1300,7 +1301,7 @@ function apiMessages() {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m);
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
+        ...imgs.map((i) => i.video ? {type: "video_url", video_url: {url: i.url}} : {type: "image_url", image_url: {url: i.url}})] : text});
     } else if (!(busy && busy.msg === m)) {            // the answer being asked for now is not history yet
       out.push(...assistantMessages(m));
     }
@@ -1630,6 +1631,7 @@ $("export-btn").onclick = () => {
 // pictures and text files: the attach button, dropping them on the chat, or pasting a picture (issue #30)
 const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|mq4|mq5|mqh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
 const MAX_TEXT_FILE = 512 * 1024;
+const MAX_VIDEO_FILE = 100e6;
 function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
          TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
@@ -1652,6 +1654,14 @@ function addFiles(files) {
         renderAttachments();
         StrataHistory.makeThumb(url, thumbDeps).then((thumb) => { if (thumb) entry.thumb = thumb; });
       };
+      r.readAsDataURL(f);
+      continue;
+    }
+    if (f.type.startsWith("video/")) {                  // travels with the pictures, marked `video`
+      if (!health.video) { toast("warn", tr("file.videosOff", "Videos are off"), tr("file.videosOffText", "This server doesn't read videos.")); continue; }
+      if (f.size > MAX_VIDEO_FILE) { toast("warn", tr("file.videoBig", "Video too large"), tr("file.videoBigText", "{name} is over 100 MB.", {name: f.name})); continue; }
+      const r = new FileReader();
+      r.onload = () => { attachments.push({kind: "image", video: true, name: f.name, url: r.result}); renderAttachments(); };
       r.readAsDataURL(f);
       continue;
     }
@@ -1716,7 +1726,7 @@ for (const id of ["chat", "composer"]) {
 $("file").onchange = () => { addFiles($("file").files); $("file").value = ""; };
 $("input").addEventListener("paste", (e) => {
   if (!health.images) return;
-  const files = [...(e.clipboardData || {}).files || []].filter((f) => f.type.startsWith("image/"));
+  const files = [...(e.clipboardData || {}).files || []].filter((f) => /^(image|video)\//.test(f.type));
   if (files.length) { e.preventDefault(); addFiles(files); }
 });
 

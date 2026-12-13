@@ -92,6 +92,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     HIGH_EFFORT,
     HOLD_KEY,
     IMAGE_PAD,
+    VIDEO_PAD,
     IM_END,
     KEEPALIVE_S,
     KEEP_CKPT_KEY,
@@ -118,6 +119,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     STALL_IO_EPS_B,
     V1_V1_ALIASES,
     VISION_START,
+    VISION_END,
     _timeout_env,
     engine_frozen,
     fit_floor,
@@ -335,7 +337,8 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
+                            forced_call, images_of, literal_tags, mark_think_literals, media_of, openai_to_messages, require_messages,
+                            videos_of,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
@@ -3377,6 +3380,9 @@ class Vision:
         self.cpu_only = not cfg.get("gpu")              # a CPU reader by choice: an on-demand start asks the expert cache for nothing
         self.cpu_note = None                            # why, in words for the person (strata_control/reader_room.py), when the card had no room
         self.reader = None                              # "own" (Strata's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
+        self.supports_video_pair = False                # True when strata-vision advertises VIDEO_PAIR1 (native 2-tap temporal Conv3D ENCV)
+        self.ready_seen = False                         # a READY line was read: supports_video_pair is known
+        self.video = cfg.get("video") is True           # opt-in: the vision section's "video": true (`strata launch --video on`)
         self.proc = None
         self.stopped = True
         self.lock = threading.RLock()
@@ -3554,6 +3560,8 @@ class Vision:
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
+        self.supports_video_pair = "VIDEO_PAIR1" in words[3:]
+        self.ready_seen = True
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -3650,22 +3658,29 @@ class Vision:
         try:
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                return all(self.key_of(src)[0] in self.cache for src in sources)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
 
+    def key_of(self, src) -> tuple[str, bytes]:
+        """The cache key of a picture (bytes, a data: URL or a path) or of a video's frame pair (video.VideoPair), and the
+        normalized picture (a pair's first frame).  Hex: the engine reads its start as a number (img_keys)."""
+        if hasattr(src, "frame1"):
+            b0, b1 = self.normalize(src.frame0), self.normalize(src.frame1)
+            return hashlib.sha256(b"pair\0" + hashlib.sha256(b0).digest() + hashlib.sha256(b1).digest()).hexdigest()[:32], b0
+        data = self.normalize(src if isinstance(src, bytes) else self.load(src))
+        return hashlib.sha256(data).hexdigest()[:32], data
+
     def uncached_work(self, sources: list) -> tuple[int, int]:
-        """Distinct pictures the reader will see, and their estimated tokens. The caller holds the batch lock."""
+        """Distinct pictures (or frame pairs) the reader will see, and their estimated tokens. The caller holds the batch lock."""
         self._ensure_dir()
         seen = set()
         tokens = 0
         for src in sources:
             try:
-                data = self.normalize(src if isinstance(src, bytes) else self.load(src))
+                key, data = self.key_of(src)
             except (ValueError, OSError):
-                data = None                              # encode() reports the error, or a tool picture becomes a note
-            key = hashlib.sha256(data).hexdigest()[:32] if data is not None else src
+                key, data = src, None                    # encode() reports the error, or a tool picture becomes a note
             if key in self.cache or key in seen:
                 continue
             seen.add(key)
@@ -3776,11 +3791,16 @@ class Vision:
         return out.getvalue()
 
     def _trim_cache(self):
-        """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
-        while len(self.cache) > 64:
+        """The caller holds self.lock; drop the oldest files over the bound once no batch still needs their paths."""
+        while self._cache_over():
             old = next(iter(self.cache))
             self.cache.pop(old)[0].unlink(missing_ok=True)
 
+    def _cache_over(self) -> bool:
+        """Over 64 encoded files; with video on, also over the tokens of 64 pictures of the largest size: a video is up to
+        384 small frame pairs, and the whole chat is sent again with every turn."""
+        return len(self.cache) > 64 and not (getattr(self, "video", False) and
+                                             sum(n for _, n in self.cache.values()) <= 64 * (self.max_tokens or 1024))
 
     @contextlib.contextmanager
     def batch(self):
@@ -3847,7 +3867,51 @@ class Vision:
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
                 for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= 64:
+                    if not self._cache_over():
+                        break
+                    if str(self.cache[old][0]) not in held:
+                        self.cache.pop(old)[0].unlink(missing_ok=True)
+            return self.cache[key]
+
+    def encode_pair(self, pair, keep=()) -> tuple[Path, int]:
+        """Native 2-frame temporal Conv3D encoding (`ENCV <f0> <f1> <out>`): -> (embeddings file, number of video tokens)."""
+        key, b0 = self.key_of(pair)
+        b1 = self.normalize(pair.frame1)
+        with self.lock:
+            if self._ensure_dir() and self.alive():
+                self.restart()
+            if key in self.cache:
+                self.cache[key] = self.cache.pop(key)
+                return self.cache[key]
+            if self.proc is None or self.proc.stdin is None:
+                raise ValueError("the picture reader is not running")
+            if not self.supports_video_pair:
+                raise ValueError("this strata-vision binary does not support native video pairs (VIDEO_PAIR1)")
+            f0 = self.dir / f"{key}_0.img"
+            f1 = self.dir / f"{key}_1.img"
+            out = self.dir / f"{key}.sve"
+            f0.write_bytes(b0)
+            f1.write_bytes(b1)
+            try:
+                self.proc.stdin.write(f"ENCV {f0.name} {f1.name} {out.name}\n")
+                self.proc.stdin.flush()
+                try:
+                    line = self._readline(VISION_ENCODE_S, "the video frame pair could not be read").strip()
+                except RuntimeError as e:
+                    self.stopped = True
+                    raise ValueError(str(e)) from None
+            finally:
+                f0.unlink(missing_ok=True)
+                f1.unlink(missing_ok=True)
+            if not line.startswith("OK"):
+                raise ValueError("the video frame pair could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                                "the vision encoder stopped"))
+            self.cache[key] = (out, int(line.split()[1]))
+            self.warn_if_over_limit(self.cache[key][1])
+            if not self.cache_batches:
+                held = {str(p) for p in keep} | {str(out)}
+                for old in list(self.cache):
+                    if not self._cache_over():
                         break
                     if str(self.cache[old][0]) not in held:
                         self.cache.pop(old)[0].unlink(missing_ok=True)
@@ -5110,6 +5174,33 @@ class Service:
             return True
         return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
+    def has_video(self) -> bool:
+        """Whether this server reads videos: opt-in ("video": true in the config's vision section, which
+        `strata launch --video on` writes), and a picture reader with native 2-tap temporal pairs (VIDEO_PAIR1)."""
+        v = self.vision
+        # an on-demand reader that has not started yet has not said VIDEO_PAIR1: video counts as on until it has
+        # (a reader without it then answers a video with a 400 that says so, Vision.encode_pair)
+        return bool(v is not None and getattr(v, "video", False)
+                    and (getattr(v, "supports_video_pair", False) or not getattr(v, "ready_seen", True)))
+
+    def _refuse_videos_that_cannot_fit(self, ids: list[int], opened: list, encoded_ids) -> None:
+        """A ContextOverflow before any video is decoded or encoded, when the fewest tokens the videos can make
+        (video.OpenedVideo.tokens_at_least: the frame size, the reader's --max-tokens, the pairs sampling gives at
+        least) leave no room to answer.  Pictures count one token each here: the full check after encoding stays."""
+        ctx = self.engine.max_context if self.engine.max_context > 0 else getattr(self.engine, "known_ctx", 0)
+        if ctx <= 0:
+            return
+        limit = getattr(self.vision, "max_tokens", 0) or 0
+        marker = len(self.tok.encode("<0.0 seconds>", parse_special=False)) + 2      # the timestamp, start and end
+        # each video's <|vision_start|><|video_pad|><|vision_end|> in the prompt becomes its pairs
+        at_least = len(ids) + sum(v.tokens_at_least(limit, marker) - 3 for v in opened)
+        if ctx - CTX_SLACK - at_least < 1:
+            self.forget_prompt(encoded_ids)
+            raise ContextOverflow("request exceeds the context window: "
+                                  f"prompt (at least {at_least} tokens, {len(opened)} video(s) counted before decoding) "
+                                  f"leaves no room to answer in the context ({ctx}); requests are never truncated; "
+                                  f"send a shorter or smaller video, or a lower fps", prompt=at_least, context=ctx)
+
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
         for every level (0: none); else the level's own (INKLING_BUDGET_BY_EFFORT)."""
@@ -5978,7 +6069,7 @@ class Service:
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": getattr(self, "requested_slots", max(1, int(getattr(self.engine, "batch", 0) or 0)))},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
-            "vision": {"enabled": images, "available": images, "error": None},
+            "vision": {"enabled": images, "available": images, **({"video": True} if self.has_video() else {}), "error": None},
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
@@ -6102,6 +6193,22 @@ class Service:
                   f"shrink {shrink:.3f} s, start {start:.3f} s, encode {done - (encoding or done):.3f} s, "
                   f"stop + grow {stop:.3f} s", flush=True)
 
+    def _encode_media(self, media_plan, cancel=None) -> list[list[tuple[Path, int]]]:
+        """Each image's and each video's (embeddings file, tokens), one a frame pair.  The caller holds the reader's turn."""
+        v = self.vision
+        if all(kind == "image" for kind, _ in media_plan):
+            images = [src for _, src in media_plan]
+            return [[rec] for rec in (v.encode_all(images, cancel) if hasattr(v, "encode_all") else [v.encode(src) for src in images])]
+        out, keep = [], []
+        for kind, got in media_plan:
+            out.append([])
+            for src in [got] if kind == "image" else got:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                out[-1].append(v.encode(src, keep=keep) if kind == "image" else v.encode_pair(src, keep=keep))
+                keep.append(out[-1][-1][0])
+        return out
+
     def _note_unreadable_tool_images(self, messages, cancel=None, pending=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
@@ -6191,11 +6298,14 @@ class Service:
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
-        had_images = bool(images)
+        videos = videos_of(messages)
+        had_images = bool(images or videos)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
         q4s_pictures = bool(images) and getattr(self, "q4s", False)      # Qwen4 on strata-q4-lite: the engine reads the pictures (INFO images=1), like Ling-3.2-Air; `image=<path>` keys
+        if videos and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "q4s", False)):
+            raise ValueError("native video input is not supported by this model family")
         if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or q4s_pictures):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite): in-process engine reads pictures directly (INFO images=1)
             kind_mod = inkling_kind if self.inkling else ling32_kind if (getattr(self, "ling32", False) or q4s_pictures) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
@@ -6239,12 +6349,21 @@ class Service:
             else:
                 self.embeddings.hy4 = written
             images = []
-        if images:
+        media_plan: list[tuple[str, object]] = []
+        if images or videos:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
-                                 "'vision'), so it cannot read images")
+                                 "'vision'), so it cannot read images or videos")
+            if videos and isinstance(self.vision, Hy4FlashPictures):
+                raise ValueError("native video input is not supported by this vision backend")
+            if videos and not self.has_video():
+                raise ValueError("video input is off on this server (it is opt-in: start it with `strata launch "
+                                 "--video on`, or set \"video\": true in the config's vision section)"
+                                 if not getattr(self.vision, "video", False) else
+                                 "this server's picture reader cannot read videos (it needs a strata-vision with "
+                                 "native video pairs, VIDEO_PAIR1)")
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
             def fetch(src):
@@ -6254,23 +6373,51 @@ class Service:
                     if src.startswith(("http://", "https://")) else src
             if pending:
                 fetched.update((src, fetch(src)) for src in images if src.startswith(("http://", "https://")))
-            images = [fetch(src) for src in images]
             if isinstance(self.vision, Hy4FlashPictures):
+                images = [fetch(src) for src in images]
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
                 images = []
                 gguf_images = True
-        if images:
+            else:
+                sampled = []                            # each video's frame pairs, in prompt order
+                if videos:
+                    from serve import video as video_mod
+                    if pending:
+                        ids, encoded_ids = prompt_ids()
+                    with contextlib.ExitStack() as videos_open:
+                        # every video is copied and probed first, and none is decoded or encoded when even the fewest
+                        # tokens they can make do not fit: a 400 in a moment, not after a minute of decoding
+                        opened = []
+                        for item in videos:
+                            if cancel is not None and cancel.is_set():
+                                raise ClientGone()
+                            opened.append(videos_open.enter_context(video_mod.opened_video(
+                                item["source"], fps=item.get("fps"), offline=self.offline)))
+                        self._refuse_videos_that_cannot_fit(ids, opened, encoded_ids)
+                        for v in opened:
+                            if cancel is not None and cancel.is_set():
+                                raise ClientGone()
+                            sampled.append(video_mod.sample_opened(v))
+
+                def plan():
+                    pairs = iter(sampled)
+                    return [(item["type"], fetch(item["source"]) if item["type"] == "image" else next(pairs))
+                            for item in media_of(messages)]
+                media_plan = plan()
+        if media_plan:
             pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+            vpad = self.tok.encode(VIDEO_PAD, parse_special=True)[0] if videos else None
             start = self.tok.encode(VISION_START, parse_special=True)[0]
+            vend = self.tok.encode(VISION_END, parse_special=True)[0]
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
-        with (self._turn(cancel) if images else contextlib.nullcontext()), \
-                (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
-            if images:
+        with (self._turn(cancel) if media_plan else contextlib.nullcontext()), \
+                (self.vision.batch() if media_plan and hasattr(self.vision, "batch") else contextlib.nullcontext()):
+            if media_plan:
                 try:
-                    with self._vision_turn(images):
+                    with self._vision_turn([src for kind, got in media_plan for src in ([got] if kind == "image" else got)]):
                         if pending:
                             for content, n, src in pending:
                                 if cancel is not None and cancel.is_set():
@@ -6279,39 +6426,51 @@ class Service:
                                     self.vision.encode(src)
                                 except (ValueError, OSError, RuntimeError) as e:
                                     self._omit_tool_image(content, n, e)
-                            images = [fetch(src) for src in images_of(messages)]
-                        encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                                   else [self.vision.encode(src) for src in images])
+                            media_plan = plan()
+                        encoded = self._encode_media(media_plan, cancel)
                 except EngineDied as e:
-                    if not pending or len(pending) != len(images):
+                    if not pending or len(pending) != len(media_plan):
                         raise
                     for content, n, src in pending:
                         self._omit_tool_image(content, n, e)
-                    images = encoded = []
+                    media_plan = encoded = []
                 finally:
                     self.last_image_at = time.time()
                 if pending:
                     ids, encoded_ids = prompt_ids()
-                    had_images = bool(images)
-            if images:
-                # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-                # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-                # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-                literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-                out, k = [], 0
-                for j, t in enumerate(ids):
-                    if t == pad and j > 0 and ids[j - 1] == start:
-                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                        if k == len(encoded):
-                            raise ValueError("the prompt and its images do not match")
-                        out += [pad] * encoded[k][1]
+                    had_images = bool(media_plan)
+            if media_plan:
+                # one <|image_pad|> per image -> one per image token; one <|video_pad|> per video -> its frame pairs, each
+                # `<t.s seconds><|vision_start|><|video_pad|>*n<|vision_end|>`.  Only the markers the template writes (right after
+                # <|vision_start|>) are media: the same text inside a message (an agent reading these docs, #150) is kept as plain
+                # text, or it took an image's place and the counts no longer matched.
+                literal = {pad: self.tok.encode(IMAGE_PAD, parse_special=False)}
+                if vpad is not None:
+                    literal[vpad] = self.tok.encode(VIDEO_PAD, parse_special=False)
+                out, k, j = [], 0, 0
+                while j < len(ids):
+                    t = ids[j]
+                    if t in literal and j > 0 and ids[j - 1] == start:
+                        # more markers than media: text parts that cut both markers apart (the literal marks keep whole ones text)
+                        if k == len(encoded) or (media_plan[k][0] == "video") != (t == vpad):
+                            raise ValueError("the prompt and its images or videos do not match")
+                        if t == pad:
+                            out += [pad] * encoded[k][0][1]
+                        else:
+                            out.pop()                       # each pair writes its own start and end
+                            for (_, n), pair in zip(encoded[k], media_plan[k][1]):
+                                out += self.tok.encode(f"<{pair.timestamp_s:.1f} seconds>", parse_special=False) + [start] + [vpad] * n + [vend]
+                            if j + 1 < len(ids) and ids[j + 1] == vend:
+                                j += 1
                         k += 1
-                    elif t == pad:
-                        out += literal
+                    elif t in literal:
+                        out += literal[t]
                     else:
                         out.append(t)
+                    j += 1
                 if k != len(encoded):
-                    raise ValueError("the prompt and its images do not match")
+                    raise ValueError("the prompt and its images or videos do not match")
+                encoded_records = [rec for item in encoded for rec in item]
                 ids = out
             ctx = self.engine.max_context
             if ctx <= 0:
@@ -6358,17 +6517,17 @@ class Service:
                 print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
                       f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
                 max_new = max(1, room)          # a shorter completion beats a 400 (the default)
-            if images:
-                # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
+            if media_plan:
+                # The request's images/video pairs in one file for GENI (~10 MB a picture), written once nothing above refuses the
                 # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
                 # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
+                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded_records))
                 self.embeddings.path = combined             # first, so a half-written one is found as well
                 # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
                 # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
                 # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-                self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-                write_temporary(combined, [p for p, _ in encoded])
+                self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded_records]
+                write_temporary(combined, [p for p, _ in encoded_records])
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
         if (req is not None and "strata_prefix" not in req and self.inkling and not had_images and
@@ -8438,7 +8597,7 @@ def make_handler(svc: Service):
             elif path in ("/health", "/api/health"):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "family": svc.family,
-                                 "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                                 "images": svc.has_vision(), **({"video": True} if svc.has_video() else {}), "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
                                  "loaded": svc.loaded(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
@@ -8486,7 +8645,8 @@ def make_handler(svc: Service):
                              "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
                              "limit": {"context": ctx, "output": cap},
                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
-                             "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
+                             "architecture": {"input_modalities": (["text", "image", "video"] if svc.has_video()
+                                                                    else ["text", "image"] if svc.has_vision() else ["text"]),
                                               "output_modalities": ["text"]}}
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
@@ -8812,7 +8972,7 @@ def make_handler(svc: Service):
                      "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
-                     "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
+                     "modalities": {"vision": svc.has_vision(), **({"video": True} if svc.has_video() else {})}, "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded()}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
