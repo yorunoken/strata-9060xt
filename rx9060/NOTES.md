@@ -284,6 +284,7 @@ Next, in order:
    GSQ IQ3_S (12.22 GiB experts, 1 GB more download) if picture detail matters.
 Dead ends (do not retry): SH_STREAM, Q6/Q8_PACKED, MMVF_ROWS, GDN_SPLIT, GR_DOWN_RPW, GR_Q32_G, ADAPT_LAG, QFUSE,
 adapt-decay 0.85, --resident-cpu-experts, --mtp-q4 head, L3_PF, --pool-workers 11, --adapt-every 1.
+Dead ends of 2026-12-13, against the tool-result flip (section of that name): HSA_ENABLE_SDMA=0, PREFILL_COPY_EVENT_EVERY, HIP_QUEUE_PRIME=0, a high- or low-priority prompt copy stream.
 Dead ends of 2026-12-07 (do not retry; batch numbers in "Day 2026-12-07"): STRATA_SPEC_COUPLED / SPEC_GUMBEL (42),
 WARM=1 page-cache read (43), --mtp-window 4096 / 2048 (47), STRATA_GDN_COMMIT_BLOCKS and STRATA_MTP_NORM256 (48-49),
 ROC_USE_FGS_KERNARG=0 (48, no gain), ROC_SYSTEM_SCOPE_SIGNAL=0 (48, hangs at start), STRATA_MLP_FUSE (51-53, needs
@@ -2778,7 +2779,7 @@ the flip below, which hits both.
 **Ways back:** `VISION_GPU=0 qwen4` (CPU reader, old control copy), `EXE=.../build-q4opt/strata.rx29 qwen4` (the engine before too), VISION_GPU_MIN=N for another limit.
 Not tested: a game on the card during a picture turn (the reader falls back to the CPU if it cannot start); --chat-cache-dir with a picture turn.
 
-### Open: tool-result prompts flip between ~2,550 and ~2,000 t/s (both engines, with and without --vram-elastic)
+### Solved later the same day ("The tool-result flip" below): tool-result prompts flip between ~2,550 and ~2,000 t/s (both engines, with and without --vram-elastic)
 
 replyturn.py (25k chat, then ~500-token replies and ~1,700-token tool results): each turn is fast (~650 ms) or slow (~810 ms), the state stays for 1-6 turns, some
 servers never leave the fast one. 18 of 40 turns slow with --vram-elastic, 17 of 50 without: no clear difference. In a slow turn the host staging takes 690-730 ms instead of
@@ -2863,6 +2864,30 @@ Real screen recordings: it follows what happens; at the first budget it guessed 
 With temperature 0 and thinking off it can fall into repeating a line; normal sampling was not seen to.
 Not supported: sound; a video in a tool result (pictures only, as upstream). Not tested: a game on the card meanwhile, clips over 3 minutes.
 
+### The tool-result flip, 2026-12-13: GPU_MAX_HW_QUEUES=3 (in the launcher)
+
+A tool result of ~1,700 tokens read at ~2,400 or ~1,850 t/s (0.66 or 0.87 s), flipping in the middle of a chat. Cause found by Codex (gpt-6.3-astra, 26 min; report and raw logs in
+../strata-rx9060-flip/codex/, REPORT-3.md): a small kernel read the wave's hardware ids on both streams. The prompt path's expert copies and its compute work are two hardware
+queues; when the GPU puts both on one pipe, the gaps between the copies grow (305 -> 491 ms over 3,072 copies; the copies themselves are not slower). 46 turns on separate pipes 664 ms, 5 on one
+pipe 862 ms (medians). The placement changes while the engine runs, with the same two streams, so priming the queues at the start cannot hold it.
+
+The engine opens 6 compute queues with the runtime's default (4 normal, 1 high priority, 1 small one) and 2 for DMA. GPU_MAX_HW_QUEUES=3 leaves 5, =2 leaves 4. My guess, not verified: there are more queues than
+the scheduler has places for (only queue ids 2 and 3 on pipes 0 and 1 were ever seen), so it keeps moving them.
+
+replyturn.py, 14 tool results a server, slow = over 650 ms of staging:
+
+| | servers with slow turns | slow turns |
+|---|---|---|
+| default, first set (08:35-08:47) | 4 of 5 | 30 of 70 |
+| default, later sets, alternating with the cap | 5 of 15 | 18 of 210 |
+| capped (3 queues: 15 servers, 2 queues: 3), same time as the later sets | 0 of 18 | 0 of 252 |
+
+By server against the later sets only p = 0.013 (Fisher). It removes the slow turns; a normal turn is as fast as before (~665 ms). Nothing else moved: cold 24k read 4,001-4,047 against 4,020-4,053 t/s, decode the same,
+180k cold read 46.6-47.7 against 46.5-48.6 s, next turn at 180k 2.2-2.4 s (one 4.3) against 1.8-2.7 s. Videos and pictures checked through the launcher. Back: GPU_MAX_HW_QUEUES=4 qwen4.
+
+Tried and no help (do not retry): HSA_ENABLE_SDMA=0 (24 of 28 slow), STRATA_PREFILL_COPY_EVENT_EVERY=16 (2 of 28, flips all the same), STRATA_HIP_QUEUE_PRIME=0 (flips too), the copy stream at
+high priority (28 of 28 slow) or low priority (41 of 70) (patch not kept).
+
 ### One tree again, 2026-12-13
 
 The ~140 loose files are committed (three commits, local), and the engine branches (rx9060-fast, rx9060-elastic, rx9060-video) are merged into rx9060-iq3s: the main folder now has the engine
@@ -2872,7 +2897,7 @@ the launcher runs. The loose tree's own Qwen4 DFlash2 port gave way to upstream'
 
 1. One tree: done, see above. Open: the push (needs the user's yes) and the publish items (QUALITY.md link, /home paths in scripts and json).
 2. Jumping back: done, see above. Switching thinking on or off in a chat changes the start of the prompt and reads all of it again (94 s at 320k): the template, not a bug.
-3. The tool-result flip, ~20%: with Codex, see below if there is a result.
+3. The tool-result flip: done, GPU_MAX_HW_QUEUES=3, see above.
 4. Native video: done, see above.
 5. The injection test on Swift: done, 0 of 27, every answer reported the hidden text (the tanarchy table in "Prompt-injection test").
 - 1M context: dropped by the user, not even a benchmark. CTX stays 524288.
