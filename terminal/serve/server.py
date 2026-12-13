@@ -3384,6 +3384,8 @@ class Vision:
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
+        self.elastic_release = self.elastic and cfg.get("elastic_release") is True
+        self.gpu_min_tokens = int(cfg.get("gpu_min_tokens") or 0) if self.elastic else 0
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         if not lazy and not self.elastic:
@@ -3650,6 +3652,31 @@ class Vision:
                            for src in sources)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
+
+    def uncached_work(self, sources: list) -> tuple[int, int]:
+        """Distinct pictures the reader will see, and their estimated tokens. The caller holds the batch lock."""
+        self._ensure_dir()
+        seen = set()
+        tokens = 0
+        for src in sources:
+            try:
+                data = self.normalize(src if isinstance(src, bytes) else self.load(src))
+            except (ValueError, OSError):
+                data = None                              # encode() reports the error, or a tool picture becomes a note
+            key = hashlib.sha256(data).hexdigest()[:32] if data is not None else src
+            if key in self.cache or key in seen:
+                continue
+            seen.add(key)
+            try:
+                import io
+                from PIL import Image
+                with Image.open(io.BytesIO(data), formats=PICTURE_FORMATS) as im:
+                    w, h = im.size
+                estimate = round(w / 32) * round(h / 32)
+                tokens += min(estimate, self.max_tokens) if self.max_tokens else estimate
+            except Exception:  # noqa: BLE001 - Pillow is optional, and some headers are unreadable
+                tokens += self.max_tokens
+        return len(seen), tokens
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
@@ -5163,7 +5190,7 @@ class Service:
         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
 
-    def _vision_up(self):
+    def _vision_up(self, cpu=False, timed=False):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
         cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
         warm-up, a few seconds).  If the cache cannot shrink (an engine without --vram-elastic, the resident low-RAM mode)
@@ -5171,23 +5198,26 @@ class Service:
         it just starts, and the cache is not asked."""
         v = self.vision
         if not getattr(v, "elastic", False) or v.alive():
-            return
-        if getattr(v, "cpu_only", False):               # a CPU reader needs no VRAM, so the cache is not asked
-            t0 = time.time()
+            return 0.0
+        if getattr(v, "cpu_only", False) or (cpu and v.use_cpu()):
+            t0 = time.monotonic()
             try:
                 v.restart()
             except Exception as e:
                 raise EngineDied(f"the image encoder failed to start: {e}") from e
-            print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s, on the CPU", flush=True)
-            return
+            if not timed:
+                print(f"[strata] images: the image encoder started in {time.monotonic() - t0:.1f} s, on the CPU", flush=True)
+            return 0.0
+        before = time.monotonic()
         if self.loaded() and not self._engine_has_vram_command():
             self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
         if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
             try:
                 out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
                 self.vision_held = True
-                print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
-                      f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+                if not timed:
+                    print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
+                          f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
             except ValueError as e:
                 self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
                 note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
@@ -5197,22 +5227,21 @@ class Service:
             self._vision_room_check(v, "")
         if self.vision_held:
             time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
-        free0, t0 = self.free_vram_mib(), time.time()
+        shrink = time.monotonic() - before
+        if not timed:
+            free0, t0 = self.free_vram_mib(), time.time()
         try:
             v.restart()
         except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
             raise EngineDied(f"the image encoder failed to start: {e}") from e
-        free1 = self.free_vram_mib()
-        took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
         on_cpu = getattr(v, "on_cpu", False)
-        print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
-        if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-            # the CPU reader needs no VRAM: the cache takes back what it made room for
-            try:
-                self.engine.vram(self._engine_reserve())
-            except ValueError as e:
-                print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
-            self.vision_held = False
+        if not timed:
+            free1 = self.free_vram_mib()
+            took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
+            print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
+        if on_cpu:
+            self._vision_grow()
+        return shrink
 
     def _vision_room_check(self, v, note: str):
         """The expert cache cannot make room: the GPU reader goes into the VRAM that is free, if that is READER_NEEDS_MIB, else the
@@ -5225,6 +5254,23 @@ class Service:
         elif note:
             print(f"[strata] images: the expert cache did not make room for the image encoder{note}; starting it anyway", flush=True)
 
+    def _vision_grow(self) -> str:
+        if not self.vision_held or not hasattr(self.engine, "vram") or not self.loaded():
+            return ""
+        try:
+            out = self.engine.vram(self._engine_reserve())
+        except Exception as e:  # keep the loan outstanding for the idle thread
+            print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
+            return ""
+        self.vision_held = False
+        return (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
+                f"{out.get('expert_cache_full_mib')} MiB)")
+
+    def _vision_stop(self) -> str:
+        """The caller holds the FIFO. Unload keeps the encoded files for the prompt."""
+        self.vision.unload()
+        return self._vision_grow()
+
     def _vision_idle_down(self, force: bool = False) -> str:
         """An elastic encoder idle for elastic_idle_s (or force) stops, and the expert cache takes its VRAM back:
         "down", "busy" (a request holds the turn, or a picture came more recently) or "nothing" (not elastic or not
@@ -5232,21 +5278,19 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False) or not (self.vision_held or v.alive()):
             return "nothing"
-        if not force and time.time() - self.last_image_at < v.elastic_idle_s:
+        if not force and not getattr(v, "elastic_release", False) and time.time() - self.last_image_at < v.elastic_idle_s:
             return "busy"
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
-            v.unload()
-            back = ""
-            if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-                out = self.engine.vram(self._engine_reserve())
-                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
-                        f"{out.get('expert_cache_full_mib')} MiB)")
+            back = self._vision_stop()
+            if getattr(v, "elastic_release", False):
+                if back:
+                    print(f"[strata] images: retried returning VRAM{back}", flush=True)
+                return "down"
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
             print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
                   flush=True)
-            self.vision_held = False
             return "down"
         finally:
             self.fifo.release()
@@ -5255,8 +5299,9 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False):
             return
-        print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
-              f"without one", flush=True)
+        if not getattr(v, "elastic_release", False):
+            print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
+                  f"without one", flush=True)
 
         def loop():
             while True:
@@ -6012,7 +6057,46 @@ class Service:
         finally:
             self.fifo.release()
 
-    def _note_unreadable_tool_images(self, messages, cancel=None):
+    @contextlib.contextmanager
+    def _vision_turn(self, images):
+        """Start at most one reader under the caller's FIFO, and release it before the prompt."""
+        v = self.vision
+        release = getattr(v, "elastic_release", False)
+        threshold = getattr(v, "gpu_min_tokens", 0)
+        if not (release or threshold):
+            if not (hasattr(v, "all_cached") and v.all_cached(images)):
+                self._vision_up()
+            yield
+            return
+        count, tokens = v.uncached_work(images)
+        if not count:
+            print(f"[strata] images: cache, {len(images)} picture(s), 0 new tokens, "
+                  "shrink 0 s, start 0 s, encode 0 s, stop + grow 0 s", flush=True)
+            yield
+            return
+        cpu = tokens < threshold and v.cpu_spawn is not None
+        shrink = stop = 0.0
+        encoding = None
+        before = time.monotonic()
+        try:
+            if v.alive() and v.on_cpu != cpu:
+                self._vision_stop()
+                stop = time.monotonic() - before
+            shrink = self._vision_up(cpu=cpu, timed=True)
+            encoding = time.monotonic()
+            yield
+        finally:
+            done = time.monotonic()
+            reader = "CPU" if v.cpu_only or v.on_cpu else "GPU"
+            start = (encoding or done) - before - stop - shrink
+            if release:
+                self._vision_stop()
+                stop += time.monotonic() - done
+            print(f"[strata] images: {reader}, {count} picture(s), {tokens} estimated tokens, "
+                  f"shrink {shrink:.3f} s, start {start:.3f} s, encode {done - (encoding or done):.3f} s, "
+                  f"stop + grow {stop:.3f} s", flush=True)
+
+    def _note_unreadable_tool_images(self, messages, cancel=None, pending=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
@@ -6036,9 +6120,10 @@ class Service:
                             raise ValueError("offline mode cannot download an image URL")
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
-                        if self.vision is not None:
-                            with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
+                        if pending is not None:
+                            pending.append((content, n, src))   # share the reader choice and warm-up with the user's pictures
+                        elif self.vision is not None:
+                            with self._turn(cancel), self._vision_turn([src]):
                                 self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
@@ -6046,9 +6131,13 @@ class Service:
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
-                    print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
-                    content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
+                    self._omit_tool_image(content, n, why)
         return fetched
+
+    @staticmethod
+    def _omit_tool_image(content, n, why):
+        print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
+        content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
 
     def forget_prompt(self, ids):
         if self.prompts is not None:
@@ -6081,11 +6170,18 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
-        fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        ids = held_prefix(self.tok, ids, list(self.reply_streams))
-        if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
-            ids = ids + self.tok.encode(force, parse_special=True)
+        pending = [] if getattr(self.vision, "elastic_release", False) or getattr(self.vision, "gpu_min_tokens", 0) else None
+        fetched = self._note_unreadable_tool_images(messages, cancel, pending)
+
+        def prompt_ids():
+            encoded_ids = self.encode_prompt(messages, tools, kwargs)
+            ids = held_prefix(self.tok, encoded_ids, list(self.reply_streams))
+            if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+                ids = ids + self.tok.encode(force, parse_special=True)
+            return ids, encoded_ids
+
+        if not pending:
+            ids, encoded_ids = prompt_ids()
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
@@ -6150,6 +6246,8 @@ class Service:
                     raise ClientGone()
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
+            if pending:
+                fetched.update((src, fetch(src)) for src in images if src.startswith(("http://", "https://")))
             images = [fetch(src) for src in images]
             if isinstance(self.vision, Hy4FlashPictures):
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
@@ -6165,13 +6263,31 @@ class Service:
         with (self._turn(cancel) if images else contextlib.nullcontext()), \
                 (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
             if images:
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                    self._vision_up()
                 try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
+                    with self._vision_turn(images):
+                        if pending:
+                            for content, n, src in pending:
+                                if cancel is not None and cancel.is_set():
+                                    raise ClientGone()
+                                try:
+                                    self.vision.encode(src)
+                                except (ValueError, OSError, RuntimeError) as e:
+                                    self._omit_tool_image(content, n, e)
+                            images = [fetch(src) for src in images_of(messages)]
+                        encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                   else [self.vision.encode(src) for src in images])
+                except EngineDied as e:
+                    if not pending or len(pending) != len(images):
+                        raise
+                    for content, n, src in pending:
+                        self._omit_tool_image(content, n, e)
+                    images = encoded = []
                 finally:
                     self.last_image_at = time.time()
+                if pending:
+                    ids, encoded_ids = prompt_ids()
+                    had_images = bool(images)
+            if images:
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
