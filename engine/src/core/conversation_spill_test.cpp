@@ -54,6 +54,35 @@ int main() {
     // the folders: two live engines on one root keep each other's folder; a dead one's goes; nothing else is touched
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() / ("strata-spill-test-" + std::to_string(std::random_device{}()));
+    {   // persistent tier: a read refused for RAM keeps the entry (the file is fine; RAM may be free at the next turn), a cut
+        // file is still dropped (bug hunt 2026-12-10: a refused read used to drop the entry as if its file were bad)
+        const fs::path qroot = fs::temp_directory_path() / ("strata-spill-ram-" + std::to_string(std::random_device{}()));
+        fs::remove_all(qroot, ec);
+        const SessionFileIdentity Q{0xc3, 5};
+        std::string e;
+        size_t adopted = 0;
+        uint64_t serial = 0;
+        SavedConversation im;
+        im.live.ids = {5, 6, 7};
+        im.live.gdn.assign(1 << 16, 3);
+        ConversationSpill s;
+        check(s.open(qroot, uint64_t(4) << 20, e, nullptr, &Q, &adopted) && s.persistent() && s.put(im, Q, e, &serial),
+              "ram: one persistent entry");
+        SessionReadLimits tight;
+        tight.admit = [](uint64_t, std::string& why) { why = "not enough RAM (test)"; return false; };
+        SessionStatus st;
+        SavedConversation back;
+        check(!s.take_serial(serial, Q, tight, back, e, &st) && st.error == SessionError::memory && back.live.ids.empty() &&
+              s.find(serial) && fs::exists(s.find(serial)->file), "ram: a read refused for RAM keeps the entry and its file");
+        check(s.take_serial(serial, Q, {}, back, e) && back.live.ids == im.live.ids, "ram: read back once there is RAM");
+        const fs::path f = s.find(serial)->file;
+        fs::resize_file(f, fs::file_size(f) / 2, ec);
+        st = {};
+        check(!ec && !s.take_serial(serial, Q, {}, back, e, &st) && st.error != SessionError::memory && !s.find(serial) &&
+              !fs::exists(f), "ram: a cut file is still dropped");
+        s.close();
+        fs::remove_all(qroot, ec);
+    }
     {   // --conversation-spill-persist: a stable folder per model fingerprint; entries survive a restart, LRU at the cap, a grown conversation replaces its prefix
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
             SavedConversation s;

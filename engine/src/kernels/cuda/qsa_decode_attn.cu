@@ -976,15 +976,30 @@ bool pre75_attn() {
 #endif
 #endif  // ready-made CUDA engine
 }
-// `PRE` picks PR #540's kernel; the environment's choice is STRATA_ATTN_CHUNK.
+// STRATA_ATTN_NC=4 (opt-in, HIP, with PR #540's kernel): its score phase takes 4 cells a step instead of 8.  Every score is
+// the same expression either way (bit for bit: qsa_merge_daily_parity), but 4 holds fewer registers: on gfx1200 114 VGPRs
+// instead of 139, 12 waves a SIMD instead of 10, so 3 blocks a CU instead of 2.  Measured there (2026-12-10, int8 K/V,
+// the chunk pass): 3 tokens over 2051 cells 63.0 -> 54.4 us, 4 tokens 80.2 -> 71.6, 1-2 tokens within +-3%.
+static int attn_nc() {
+#if defined(__HIPCC__)
+    static const int nc = [] { const char* e = std::getenv("STRATA_ATTN_NC"); return e && std::atoi(e) == 4 ? 4 : 8; }();
+    return nc;
+#else
+    return 8;
+#endif
+}
+// `PRE` picks PR #540's kernel; the environment's choice is STRATA_ATTN_CHUNK.  `NC`: its cells a score step (HIP: 8 or 4).
 #if defined(__HIPCC__)
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M, 8, true> : attn_chunk_kernel<M>)
+#define STRATA_ATTN_CHUNK_NC(M, PRE, NC) ((NC) == 4 && (PRE) ? attn_chunk_kernel_pre75<M, 4, true> : STRATA_ATTN_CHUNK_SEL(M, PRE))
 #else
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M> : attn_chunk_kernel<M>)
+#define STRATA_ATTN_CHUNK_NC(M, PRE, NC) STRATA_ATTN_CHUNK_SEL(M, PRE)
 #endif
-#define STRATA_ATTN_CHUNK(M) STRATA_ATTN_CHUNK_SEL(M, pre75_attn())
+#define STRATA_ATTN_CHUNK(M) STRATA_ATTN_CHUNK_NC(M, pre75_attn(), attn_nc())
 #else
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) attn_chunk_kernel<M>
+#define STRATA_ATTN_CHUNK_NC(M, PRE, NC) attn_chunk_kernel<M>
 #define STRATA_ATTN_CHUNK(M) attn_chunk_kernel<M>
 #endif
 
@@ -1049,7 +1064,9 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
+    // kernel -1: the environment's choice; 0: upstream's; 1: PR #540's; 2: PR #540's with STRATA_ATTN_NC=4
+    const bool pre = kernel < 0 ? pre75_attn() : kernel >= 1;
+    const int nc = kernel < 0 ? attn_nc() : kernel == 2 ? 4 : 8;
 #endif
     // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
     const bool lane_cell = kernel < 0 && lane_cell_attn();
@@ -1112,21 +1129,21 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     else
 #endif
     if (kv_mode == 3)
-        STRATA_ATTN_CHUNK_SEL(3, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
-                                                                (int) s.page_size, scale, part_acc, part_m, part_l,
-                                                                n_chunks, (int) cap, stride);
+        STRATA_ATTN_CHUNK_NC(3, pre, nc)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+                                                                    (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                                    n_chunks, (int) cap, stride);
     else if (kv_mode == 2)
-        STRATA_ATTN_CHUNK_SEL(2, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
-                                                                (int) s.page_size, scale, part_acc, part_m, part_l,
-                                                                n_chunks, (int) cap, stride);
+        STRATA_ATTN_CHUNK_NC(2, pre, nc)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+                                                                    (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                                    n_chunks, (int) cap, stride);
     else if (kv_mode == 1)
-        STRATA_ATTN_CHUNK_SEL(1, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
-                                                                (int) s.page_size, scale, part_acc, part_m, part_l,
-                                                                n_chunks, (int) cap, stride);
+        STRATA_ATTN_CHUNK_NC(1, pre, nc)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+                                                                    (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                                    n_chunks, (int) cap, stride);
     else
-        STRATA_ATTN_CHUNK_SEL(0, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
-                                                                (int) s.page_size, scale, part_acc, part_m, part_l,
-                                                                n_chunks, (int) cap, stride);
+        STRATA_ATTN_CHUNK_NC(0, pre, nc)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+                                                                    (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                                    n_chunks, (int) cap, stride);
 }
 
 // qsa_decode_attn_batch's merge pass over the partials launch_chunks_batch wrote; `v2` names the merge kernel
@@ -1374,7 +1391,7 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
                                  int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk,
                                  void* stream) {
     if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
-        !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
+        !q || !ids || !steps || !pools.page_table || daily_chunk < 0 || daily_chunk > 2) {
         std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
         std::exit(1);
     }

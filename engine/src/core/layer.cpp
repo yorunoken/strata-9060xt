@@ -35,6 +35,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -632,6 +633,97 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
 #endif
 }
 
+// ---- STRATA_KV_HOST_GROW=1 (this fork, default off): the streamed K/V's host copy pinned as the context grows.
+// The whole copy is one anonymous reservation (no RAM until touched), its arrays at 2 MiB boundaries; each array's
+// prefix for the cells in use is registered (cudaHostRegister Portable|Mapped) in steps of STRATA_KV_HOST_GROW_STEP
+// cells (default 16384).  Without it a 512k context pins 5.16 GiB at start whatever the chat's length.  The kernels index
+// the arrays from the host address, so this needs each registered piece's device address to be its host address:
+// checked on the first piece (rx9060/hostreg_probe: identity and contiguous on gfx1200, ROCm 7); if not, the state is
+// pinned whole as before.  Row r of an array belongs to cell block r / (kv_heads * page_size), so the cells [0, N) are
+// a prefix of every array.  Same bytes, same layout per array: only which pages are pinned changes.
+#ifndef _WIN32
+struct HostGrow {
+    // tail: bytes past the array's 2 MiB slot that are still its own (the last array: the spare piece after it)
+    struct Arr { uint64_t off = 0, span = 0, row_bytes = 0, reg = 0, tail = 0; };
+    uint8_t* base = nullptr;
+    std::vector<Arr> arr;
+    int64_t rows_per_block = 0, page_size = 0, pages = 0, cells = 0, max_cells = 0;
+};
+std::vector<HostGrow> g_host_grow;
+uint64_t g_kv_host_pinned = 0;
+bool g_host_grow_lost = false;   // a refused growth could not pin the old prefix again (qsa_kv_host_intact)
+constexpr uint64_t kHostGrowAlign = 2ull << 20;
+uint64_t align_up_2m(uint64_t n) { return (n + kHostGrowAlign - 1) / kHostGrowAlign * kHostGrowAlign; }
+
+bool host_grow_wanted() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_KV_HOST_GROW"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+int64_t host_grow_step() {
+    static const int64_t n = [] {
+        const char* v = std::getenv("STRATA_KV_HOST_GROW_STEP");
+        const long long x = v != nullptr ? std::atoll(v) : 0;
+        return x > 0 ? (int64_t) x : (int64_t) 16384;
+    }();
+    return n;
+}
+
+// Pins each array's prefix for `cells` cells; false: a registration was refused (RAM) or moved.  Each array stays ONE
+// registration: a cudaMemcpy of the host copy from cell 0 (kv_stage_from_host and others) that spans two registrations
+// fails with "invalid argument" (batch 89), while a kernel reads across them fine (hostreg_probe).  So a growing array
+// is unregistered and registered again whole, with the device idle (`quiesce`, then a sync); its pages keep their bytes.
+// It grows by at least a quarter, so a 512k fill re-pins ~16 times, not 32.
+bool host_grow_to(HostGrow& hg, int64_t cells, const std::function<void()>& quiesce) {
+    if (cells <= hg.cells) return true;
+    const int64_t step = host_grow_step();
+    const int64_t want_cells = std::max(cells, hg.cells + hg.cells / 4);
+    const int64_t target = std::min(hg.max_cells, (want_cells + step - 1) / step * step);
+    const int64_t blocks = std::min(hg.pages, (target + hg.page_size - 1) / hg.page_size);
+    const auto t0 = std::chrono::steady_clock::now();
+    bool idle = false;
+    for (auto& a : hg.arr) {
+        // 64 KiB past the last row for a kernel's vector over-read, then whole 2 MiB pieces inside the array's slot
+        const uint64_t used = (uint64_t) blocks * (uint64_t) hg.rows_per_block * a.row_bytes;
+        const uint64_t want = std::min(align_up_2m(a.span) + a.tail, align_up_2m(std::min(a.span, used) + (64ull << 10)));
+        if (want <= a.reg) continue;
+        uint8_t* p = hg.base + a.off;
+        if (a.reg > 0) {
+            if (!idle) {
+                if (quiesce) quiesce();
+                cudaDeviceSynchronize();
+                idle = true;
+            }
+            if (cudaHostUnregister(p) != cudaSuccess) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata: KV streaming: could not unpin the K/V host copy to grow it\n");
+                return false;
+            }
+        }
+        void* dp = nullptr;
+        if (cudaHostRegister(p, (size_t) want, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp != (void*) p) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata: KV streaming: cannot pin %.1f MiB of the K/V host copy (%.2f GiB pinned in all): "
+                                 "RAM or the driver refused it, or it moved on the device\n", (double) want / 1048576.0,
+                         (double) g_kv_host_pinned / 1073741824.0);
+            if (a.reg > 0 && cudaHostRegister(p, (size_t) a.reg, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+                (void) cudaGetLastError();   // the old prefix back, so what is pinned still holds the cells in use ...
+                g_host_grow_lost = true;     // ... unless that is refused too: the cells in use are then not pinned
+            }
+            return false;
+        }
+        g_kv_host_pinned += want - a.reg;
+        a.reg = want;
+    }
+    if (hg.cells > 0)
+        std::fprintf(stderr, "strata: KV streaming: the K/V host copy pinned for %lld cells (%.2f GiB pinned in all) in %.0f ms\n",
+                     (long long) target, (double) g_kv_host_pinned / 1073741824.0,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    hg.cells = target;
+    return true;
+}
+#endif
+
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
@@ -796,6 +888,43 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+bool qsa_kv_host_grow() {
+#ifndef _WIN32
+    return !g_host_grow.empty();
+#else
+    return false;
+#endif
+}
+
+uint64_t qsa_kv_host_pinned_bytes() {
+#ifndef _WIN32
+    return g_host_grow.empty() ? g_kv_host_bytes : g_kv_host_pinned;
+#else
+    return g_kv_host_bytes;
+#endif
+}
+
+bool qsa_kv_host_intact() {
+#ifndef _WIN32
+    return !g_host_grow_lost;
+#else
+    return true;
+#endif
+}
+
+bool qsa_kv_host_ensure(int64_t cells, const std::function<void()>& quiesce) {
+#ifndef _WIN32
+    bool quiesced = false;   // one quiesce for all of them, and only if one grows
+    const std::function<void()> once = [&] { if (!quiesced && quiesce) quiesce(); quiesced = true; };
+    for (auto& hg : g_host_grow)
+        if (!host_grow_to(hg, cells, once)) return false;
+#else
+    (void) cells;
+    (void) quiesce;
+#endif
+    return true;
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -936,10 +1065,67 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+        // the format's arrays in carve order, each hrows rows (bytes); the plain copy packs them 16-byte aligned
+        const uint64_t b_kvq = hrows * s.head_dim, b_sc = hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2,
+                       b_q4 = hrows * q4_row, b_f16 = hrows * s.head_dim * 2;
+        std::vector<uint64_t> arr_bytes;
+        if (st.kv_hybrid) arr_bytes = {b_kvq, b_sc, b_q4};
+        else if (st.kv_q4) arr_bytes = {b_q4, b_q4};
+        else if (st.kv_int8) arr_bytes = {b_kvq, b_kvq, b_sc, b_sc};
+        else arr_bytes = {b_f16, b_f16};
+        std::vector<uint64_t> arr_off(arr_bytes.size());
+        for (size_t i = 0, at = 0; i < arr_bytes.size(); ++i) { arr_off[i] = at; at = align_up16(at + arr_bytes[i]); }
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
-            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+        uint64_t reserved = bytes;
+#ifndef _WIN32
+        if (host_grow_wanted()) {   // STRATA_KV_HOST_GROW: see HostGrow
+            uint64_t total = 0;
+            for (size_t i = 0; i < arr_bytes.size(); ++i) { arr_off[i] = total; total += align_up_2m(arr_bytes[i]); }
+            total += kHostGrowAlign;   // the plain copy's spare bytes past its last array, in a piece of their own
+            void* m = mmap(nullptr, (size_t) (total + kHostGrowAlign), PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (m != MAP_FAILED) {
+                HostGrow hg;
+                hg.base = (uint8_t*) (((uintptr_t) m + kHostGrowAlign - 1) / kHostGrowAlign * kHostGrowAlign);
+                hg.rows_per_block = s.n_head_kv * s.page_size;
+                hg.page_size = s.page_size;
+                hg.pages = pages;
+                hg.max_cells = max_cells;
+                for (size_t i = 0; i < arr_bytes.size(); ++i)
+                    hg.arr.push_back({arr_off[i], arr_bytes[i], arr_bytes[i] / hrows, 0, i + 1 == arr_bytes.size() ? kHostGrowAlign : 0});
+                const uint64_t pinned0 = g_kv_host_pinned;
+                bool ok = host_grow_to(hg, std::min<int64_t>(max_cells, host_grow_step()), nullptr);
+                for (size_t i = 0; ok && i < hg.arr.size(); ++i) {   // each piece where the kernels will look for it
+                    void* dp = nullptr;
+                    ok = cudaHostGetDevicePointer(&dp, hg.base + hg.arr[i].off, 0) == cudaSuccess && dp == hg.base + hg.arr[i].off;
+                }
+                if (ok) {
+                    h = d = hg.base;
+                    reserved = total;
+                    g_host_grow.push_back(std::move(hg));
+                    static bool said = false;
+                    if (!said) {
+                        std::fprintf(stderr, "strata: KV streaming: the host copy is pinned as the context grows (STRATA_KV_HOST_GROW, "
+                                             "steps of %lld cells)\n", (long long) host_grow_step());
+                        said = true;
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                    for (const auto& a : hg.arr)
+                        if (a.reg > 0) (void) cudaHostUnregister(hg.base + a.off);
+                    (void) cudaGetLastError();
+                    g_kv_host_pinned = pinned0;
+                    munmap(m, (size_t) (total + kHostGrowAlign));
+                    for (size_t i = 0, at = 0; i < arr_bytes.size(); ++i) { arr_off[i] = at; at = align_up16(at + arr_bytes[i]); }
+                    std::fprintf(stderr, "strata: KV streaming: STRATA_KV_HOST_GROW: a registered piece is not at its host address "
+                                         "on the device (or was refused): this state's copy is pinned whole\n");
+                }
+            }
+        }
+#endif
+        if (h == nullptr && ((h = kv_host_alloc(bytes)) == nullptr ||
+            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess)) {
             // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
             if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
                                  "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
@@ -950,23 +1136,23 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         g_kv_host_bytes += bytes;
         st.host_cpu_base = h;
         st.host_device_base = d;
-        st.host_allocation_bytes = (size_t) bytes;
-        Cursor hc{d};
+        st.host_allocation_bytes = (size_t) reserved;
+        auto at = [&](size_t i) { return d + arr_off[i]; };
         if (st.kv_hybrid) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            st.host.k_q = (int8_t*) at(0);
+            st.host.k_scale = (uint16_t*) at(1);
+            st.host.v_q4 = at(2);
         } else if (st.kv_q4) {
-            st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
-            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            st.host.k_q4 = at(0);
+            st.host.v_q4 = at(1);
         } else if (st.kv_int8) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-            st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+            st.host.k_q = (int8_t*) at(0);
+            st.host.v_q = (int8_t*) at(1);
+            st.host.k_scale = (uint16_t*) at(2);
+            st.host.v_scale = (uint16_t*) at(3);
         } else {
-            st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
-            st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+            st.host.k_pool = (uint16_t*) at(0);
+            st.host.v_pool = (uint16_t*) at(1);
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its

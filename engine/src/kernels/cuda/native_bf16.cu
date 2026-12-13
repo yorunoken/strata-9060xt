@@ -5,6 +5,7 @@
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/wave_pad.hpp"
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
 #include "strata/kernels/mlp_fuse.hpp"
 #endif
@@ -62,9 +63,12 @@ __device__ __forceinline__ void mmvf_chk_note(float a, float b, int blk, int t, 
     }
 }
 
-template <int BLOCK_SIZE>
+template <int BLOCK_SIZE, bool PAD = false>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in, int fast) {
+    if constexpr (PAD) {
+        if (blockIdx.x + 1 == gridDim.x) return;
+    }
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
@@ -130,9 +134,13 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
 // the same kernel for up to 8 activation rows - the weight row is read ONCE and every
 // token keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same warp
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
-template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
+// PAD (STRATA_WAVE_PAD=1, wave_pad.hpp): launched with one block more than the rows; that last block returns first thing.
+template <int BLOCK_SIZE, int NT, bool EXACT_T = true, bool PAD = false>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* y_, int64_t ldy, int n_in, int n_tok, int fast) {
+    if constexpr (PAD) {
+        if (blockIdx.x + 1 == gridDim.x) return;
+    }
     const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     float* STRATA_PDL_RESTRICT y = y_;
     const int t = threadIdx.x;
@@ -379,6 +387,11 @@ void mmvf_chk_report() {
     std::fprintf(stderr, "strata mmvf check: %llu accumulators compared, %llu differ; first: block %llu thread %llu n_in %llu fast %08llx plain %08llx\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
 }
 // BW-DENSE STRATA_SMALL_UNR bit 0: see bf16_f32_mmvf_multi_kernel (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
+// STRATA_WAVE_PAD=1 (wave_pad.hpp): a grid of exactly 1,024 or 2,048 waves gets one idle block more.
+// gfx1200, stories at 27k (batch 109, 2026-12-10): the 128-row BF16 projection, 10 a window, 13.6 -> 3.3 us (T = 3).
+// Batch 114 adds the other window sizes and the one-token kernel (the drafter's 256-row projection).
+bool mmvf_pad(long long n_out, int block) { return wave_pad() && (n_out * (block / 32) == 1024 || n_out * (block / 32) == 2048); }
+
 int mmvf_fast_bit() {
     static int per_dev[64];   // 0 unknown, else bit + 1
     const char* e = std::getenv("STRATA_SMALL_UNR");
@@ -536,22 +549,26 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 #else
 #define STRATA_MMVF_WIDE(N)
 #endif
+#define STRATA_MMVF_L(N, T, EX) \
+    if (mmvf_pad(n_out, N)) launch_pdl(bf16_f32_mmvf_multi_kernel<N, T, EX, true>, dim3((unsigned) n_out + 1), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); \
+    else launch_pdl(bf16_f32_mmvf_multi_kernel<N, T, EX>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast())
 #define STRATA_MMVF_M(N) case N: \
     switch (n_tok) { \
         STRATA_MMVF_WIDE(N) \
-        case 1: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 1, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        case 2: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 2, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        case 3: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 3, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
-        default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
+        case 1: STRATA_MMVF_L(N, 1, true); break; \
+        case 2: STRATA_MMVF_L(N, 2, true); break; \
+        case 3: STRATA_MMVF_L(N, 3, true); break; \
+        case 4: STRATA_MMVF_L(N, 4, true); break; \
+        case 5: STRATA_MMVF_L(N, 5, true); break; \
+        case 6: STRATA_MMVF_L(N, 6, true); break; \
+        default: STRATA_MMVF_L(N, 8, false); break; \
     } break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_M(32); STRATA_MMVF_M(64); STRATA_MMVF_M(96); STRATA_MMVF_M(128);
         STRATA_MMVF_M(160); STRATA_MMVF_M(192); STRATA_MMVF_M(224); STRATA_MMVF_M(256);
     }
 #undef STRATA_MMVF_M
+#undef STRATA_MMVF_L
 #undef STRATA_MMVF_WIDE
 #ifdef STRATA_MMVF_W
 #undef STRATA_MMVF_W
@@ -573,7 +590,8 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
 #define STRATA_MMVF_CASE(N) case N: \
-    bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
+    if (mmvf_pad(n_out, N)) bf16_f32_mmvf_kernel<N, true><<<(unsigned) n_out + 1, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); \
+    else bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_CASE(32);
         STRATA_MMVF_CASE(64);

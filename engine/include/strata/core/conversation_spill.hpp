@@ -404,8 +404,10 @@ public:
 
     /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
     /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
+    /// Persistent tier: the entry stays, and a failed read drops it, except one refused for RAM (`status`: memory), whose
+    /// file is fine and is tried again at the next turn.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error) {
+                     std::string& error, SessionStatus* status = nullptr) {
         std::filesystem::path f;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -424,11 +426,13 @@ public:
         const bool keep = persistent_now();
         SavedConversation image;
         size_t read = 0;
-        const bool ok = session_file_read(f.string(), id, image, read, error, limits);
+        SessionStatus st;
+        const bool ok = session_file_read(f.string(), id, image, read, error, limits, &st);
+        if (status) *status = st;
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok) {
+        } else if (!ok && st.error != SessionError::memory) {
             drop_serial(serial);   // (a file that does not read back is not tried again)
         }
         if (ok) out = std::move(image);
