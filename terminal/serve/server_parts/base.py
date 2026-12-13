@@ -16,6 +16,7 @@ IM_END = "<|im_end|>"
 
 
 IMAGE_PAD = "<|image_pad|>"
+VIDEO_PAD = "<|video_pad|>"
 
 
 def rttime_limit_note() -> str:
@@ -87,6 +88,7 @@ EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief 
 
 
 VISION_START = "<|vision_start|>"
+VISION_END = "<|vision_end|>"
 
 
 # #606: a reply that repeats one token this many times in a row is ended there ("length"): a model in a loop, or a
@@ -218,14 +220,14 @@ def reasoning_loop_seen(text):
     return coverage >= LOOP_COVERAGE or (len(tail) == LOOP_LINE_WINDOW and len(set(tail)) < LOOP_LINE_DISTINCT), coverage
 
 
-def _common_prefix(a, b) -> int:
-    """Length of the common prefix of two sequences of one type (lists, arrays, bytes), compared by slices."""
-    n = min(len(a), len(b))
+def _common_prefix(a, b, i=0, j=0) -> int:
+    """Number of identical tokens starting at a[i] and b[j]."""
+    n = min(len(a) - i, len(b) - j)
     lo, step = 0, 4096
     while lo < n:
         hi = min(n, lo + step)
-        if a[lo:hi] != b[lo:hi]:
-            while lo < hi and a[lo] == b[lo]:
+        if a[i+lo:i+hi] != b[j+lo:j+hi]:
+            while lo < hi and a[i+lo] == b[j+lo]:
                 lo += 1
             return lo
         lo, step = hi, step * 2
@@ -243,30 +245,38 @@ def held_prefix(tok, ids, streams):
     if not streams or not hasattr(tok, "token_bytes"):
         return ids
     from array import array
-    from bisect import bisect_right
-    from itertools import accumulate
     canon = array("i", ids)
-    best, best_held = ids, 0
+    best, end = None, 0
     for s in reversed(streams):
-        c = _common_prefix(canon, s)
-        if c >= len(s):
-            continue                                    # the canonical ids already hold all of it
-        pieces = [tok.token_bytes(i) for i in s[c:]]    # the held stream's bytes from where the ids part
-        ends = array("q", accumulate(map(len, pieces), initial=0))
-        held = b"".join(pieces)
-        cut, pos, j, mine = {0: c}, 0, c, []            # the canonical ids' bytes and boundaries over the same span
-        while j < len(canon) and pos <= len(held):
-            b = tok.token_bytes(canon[j])
-            mine.append(b)
-            pos += len(b)
+        i = j = _common_prefix(canon, s)
+        if i >= end:   # compare in canonical tokens, preferring unchanged ids on ties
+            best, end = None, i
+        while i < len(canon) and j < len(s):
+            # Different ids may spell the same bytes. Compare just until the next
+            # shared boundary or the first mismatch, then skip equal ids in bulk.
+            a, b = tok.token_bytes(canon[i]), tok.token_bytes(s[j])
+            i += 1
             j += 1
-            cut[pos] = j
-        k = bisect_right(ends, _common_prefix(b"".join(mine), held)) - 1   # held tokens wholly inside the same text
-        while k > 0 and ends[k] not in cut:
-            k -= 1
-        if k > 0 and c + k > best_held:
-            best, best_held = list(s[:c + k]) + list(canon[cut[ends[k]]:]), c + k
-    return best
+            while a != b:
+                if a.startswith(b) and j < len(s):
+                    a, b = a[len(b):], tok.token_bytes(s[j])
+                    j += 1
+                elif b.startswith(a) and i < len(canon):
+                    b, a = b[len(a):], tok.token_bytes(canon[i])
+                    i += 1
+                else:
+                    break
+            if a != b:
+                break
+            same = _common_prefix(canon, s, i, j)
+            i += same
+            j += same
+            if i > end:
+                best, end = (s, j), i
+    if best is None:
+        return ids
+    stream, stop = best
+    return list(stream[:stop]) + list(canon[end:])
 
 
 def plain_prose_ids(tok, ids, stop_ids=()) -> bool:

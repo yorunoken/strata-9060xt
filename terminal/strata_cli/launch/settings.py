@@ -30,6 +30,7 @@ ACCESS_WORDS = {"local": "This computer only", "lan": "My local network", "addre
                 "tailscale": "Tailscale"}
 TUNE_MODES = ("quick", "thorough", "skip")
 VISION_MODES = ("off", "on", "gpu", "cpu")
+VIDEO_MODES = ("off", "on")
 MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air and Qwen4-35B-A3B only (the engine decides at start; the default there); the other models take it as nothing said
 #: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it)
 PLE_MODES = ("q4", "q8")
@@ -178,6 +179,7 @@ class LaunchSettings:
     context: int | None = None
     kv: str | None = None                      # None = int8 above 8K, as setup
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
+    video: str | None = None                   # on | off (None = off): videos through the picture reader (the config's vision "video": true)
     parallel: int | None = None                # None = fit to the card
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
     draft_vocab: str | None = None              # setup's token subset for the MTP/DFlash2 draft head
@@ -539,7 +541,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         from strata_control import qwen4_family, qwen4_fit
         build = s.model if s.model in qwen4_fit.BUILD_BYTES else None
         ple = str(s.ple).upper() if s.ple else None
-        adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=disk_free_gb, ctx=s.context, build=build,
+        adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=None if s.model_path else disk_free_gb, ctx=s.context, build=build,
                                ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on" and qwen4_family.loop_ready(build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be),
                                kv=qwen4_family.kv_word(s.kv, build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be)[0], kv_auto=not s.kv, backend=be)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
@@ -553,6 +555,10 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
             row = qwen4_fit.engine_pick(backend or "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
             if not row.get("supported"):
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
+    if s.model_path and disk_free_gb is not None:             # the person's own files are used where they are (#8261): only what is not beside them is a download
+        left = _qwen4_download_left_gb(s.model_path, adv["files"])
+        if left >= 0.05 and disk_free_gb < left + qwen4_fit.DISK_MARGIN_GB:
+            adv["warnings"].append(f"The download is {left:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
     out += [Notice("warn", w, "") for w in adv["warnings"] if w.startswith("The download is")]      # only the disk-space line: no memory plan or fit notes
     if s.mtp == "on":
         out.append(Notice("warn", "MTP drafts several tokens per step: the model's own multi-token-prediction layer proposes them and the model checks them in one pass, so the answers are the same.",
@@ -572,8 +578,27 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     return out
 
 
+def _qwen4_download_left_gb(model_path: str, files: list[str]) -> float:
+    """What of a Qwen4 plan's `files` is not on this computer yet when the person gave their own files (--model-path: a file or its folder), in GB.  The file itself is the model;
+    the others (PLE table, Vision, MTP, Loop) count as there when they sit beside it.  Files that setup finds elsewhere in its own folders are counted as missing: the number only errs high."""
+    from strata_control import qwen4_fit
+    try:
+        path = Path(model_path).expanduser()
+        folder = path if path.is_dir() else path.parent
+        left = 0
+        for i, n in enumerate(files):
+            if i == 0 and path.is_file():                     # the build file is first in the plan; a file that is given is that build, whatever it is called
+                continue
+            ple_here = n in (qwen4_fit.ple_file_of(k) for k in qwen4_fit.PLE_BYTES) and any((folder / qwen4_fit.ple_file_of(k)).is_file() for k in qwen4_fit.PLE_BYTES)
+            if not (folder / n).is_file() and not ple_here:   # (either PLE table is a table: the plan's choice between them is not a download)
+                left += qwen4_fit.file_bytes(n)
+        return left / 1e9
+    except OSError:
+        return 0.0
+
+
 def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, unified=False, vendor=None, cards=None) -> list[Notice]:
-    """Qwen4-35B-A3B's Unsloth GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS; community-supported; the same engine, one rule for all three): the card's engine row (no memory paragraph: the owner's rule), the K/V word,
+    """Qwen4-35B-A3B's GGUF builds (Unsloth's UD-* and ISTA-DASLab's GSQ-RCO-*; community-supported; the same engine, one rule for all three): the card's engine row (no memory paragraph: the owner's rule), the K/V word,
     the --ple word that does not apply, and the Loop help."""
     out: list[Notice] = []
     try:
@@ -587,6 +612,9 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
+    why_hidden = qwen4_family.gsq_hidden(build, gbe)          # a GSQ-RCO build (ISTA-DASLab's GGUFs): only where the engine has the kernels for its expert types (NVIDIA / AMD, engine 0.1.76 or newer)
+    if why_hidden:
+        out.append(Notice("warn", why_hidden + ".", "Choose another build."))
     if s.kv:                                                  # the K/V word: one plain line when this build / card does not take it (on a Mac: int8 is the only format)
         _, kv_note = qwen4_family.kv_word(s.kv, build, gbe)
         if kv_note:
@@ -715,6 +743,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--kv {s.kv}")
         if s.vision:
             parts.append(f"--vision {s.vision}")
+        if s.video:
+            parts.append(f"--video {s.video}")
         if s.parallel:
             parts.append(f"--parallel {s.parallel}")
         if s.mtp:

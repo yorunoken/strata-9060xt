@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Write the engine configuration and start the server from this checkout.
+# Start Strata from this checkout or a packaged Control directory.
+# Usage: serve.sh OUT [engine args...]. See rx9060/README.md.
+# The arch supplies the public ID qwen4-35b-a3b. Setting model_name to that ID would select the Compact engine.
+# Engine env vars (STRATA_*) pass through. Logs: OUT/server.log (unless FOREGROUND), OUT/engine.log; config: OUT/cfg.json.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(realpath -m "$1"); shift
 cache_args=(--conversation-spill-mib 0)
+cache_dir=${CHAT_CACHE_DIR:-}
 engine_args=()
 while (( $# )); do
     case "$1" in
@@ -12,24 +16,40 @@ while (( $# )); do
                 echo 'qwen4: --chat-cache-dir requires a directory' >&2
                 exit 2
             fi
-            mkdir -p -m 700 -- "$2"
-            cache_dir=$(realpath -e -- "$2")
-            if [[ ! -w $cache_dir || ! -x $cache_dir ]]; then
-                printf 'qwen4: cannot write to chat cache directory: %s\n' "$cache_dir" >&2
-                exit 1
-            fi
-            cache_args=(--conversation-spill-dir "$cache_dir" --conversation-spill-persist)
-            export STRATA_PARK_OVERSIZE_SPILL=${STRATA_PARK_OVERSIZE_SPILL:-1}
+            cache_dir=$2
             shift 2 ;;
         *) engine_args+=("$1"); shift ;;
     esac
 done
+if [[ -n $cache_dir ]]; then
+    if [[ ${CHAT_CACHE_VARIANT:-gsq-iq3_xxs} != gsq-iq3_xxs ]]; then
+        cache_dir+=/$CHAT_CACHE_VARIANT
+    fi
+    mkdir -p -m 700 -- "$cache_dir"
+    cache_dir=$(realpath -e -- "$cache_dir")
+    if [[ ! -w $cache_dir || ! -x $cache_dir ]]; then
+        printf 'qwen4: cannot write to chat cache directory: %s\n' "$cache_dir" >&2
+        exit 1
+    fi
+    cache_args=(--conversation-spill-dir "$cache_dir" --conversation-spill-persist)
+    export STRATA_PARK_OVERSIZE_SPILL=${STRATA_PARK_OVERSIZE_SPILL:-1}
+fi
 set -- "${cache_args[@]}" "${engine_args[@]}"
 mkdir -p "$out"
+M=${MODEL_DIR:-$HOME/Documents/Strata/models/qwen4-35b-a3b}
+if [[ -x $here/../build-q4opt/strata.rx32 && ! -x $here/../.venv/bin/python ]]; then
+    CTRL=${CTRL:-$HOME/.local/share/strata-rx9060/control-0.1.75.0}
+    EXE=${EXE:-$here/../build-gfx1200/strata}
+    PLE=${PLE:-$M/Qwen4-35B-A3B-ngram-Q8_0.gguf}
+    PROFILE=${PROFILE:-$M/expert-profile-40x256.bin}
+fi
 CTRL=${CTRL:-$here/../terminal}
+if [[ -x $CTRL/python/bin/python3 ]]; then
+    PYTHON=${PYTHON:-$CTRL/python/bin/python3}
+    VIS=${VIS:-$HOME/.local/share/strata/components/shapes/q4_lite/engine/0.1.75.1-linux-x86_64-hip-rx9070/strata-vision}
+fi
 PYTHON=${PYTHON:-$here/../.venv/bin/python}
 EXE=${EXE:-$here/../build-q4opt/strata}
-M=${MODEL_DIR:-$HOME/Documents/Strata/models/qwen4-35b-a3b}
 PACK=${PACK:-$HOME/Documents/Strata/packs/qwen4-35b-a3b-gsq-iq3_xxs}
 TRUNK=${TRUNK:-$M/trunk40-GSQ-IQ3_XXS.gguf}
 VIS=${VIS:-$here/../build-vision/bin/strata-vision}
@@ -45,9 +65,9 @@ if [ ! -f "${PLE:-}" ]; then
     printf 'Missing PLE n-gram table: %s. See rx9060/README.md or set PLE to the file path.\n' "${PLE:-$M}" >&2
     exit 1
 fi
-"$PYTHON" -I - "$out" "$EXE" "$M" "$PLE" "$TRUNK" "$PACK" "${PORT:-8099}" "$CTRL" "${VISION:-0}" "$VIS" "${PROFILE:-$here/expert-profile-trace.bin}" "$@" <<'PY'
-import json, sys
-out, exe, m, ple, trunk, pack, port, ctrl, vision, vis, prof, *extra = sys.argv[1:]
+"$PYTHON" -I - "$out" "$EXE" "$M" "$TRUNK" "$PACK" "$PLE" "${PORT:-8099}" "$CTRL" "${VISION:-0}" "$VIS" "${PROFILE:-$here/expert-profile-trace.bin}" "$@" <<'PY'
+import json, os, sys
+out, exe, m, trunk, pack, ple, port, ctrl, vision, vis, prof, *extra = sys.argv[1:]
 args = ["--pack", pack, "--native", trunk, "--native-dense-gguf", trunk,
         "--ple-gguf", ple,
         "--expert-profile", prof, "--expert-cache", "auto", *extra]
@@ -55,10 +75,16 @@ cfg = {"exe": exe, "args": args, "cwd": ctrl, "tokenizer": f"{pack}/tokenizer",
        "arch": "qwen4exp_q4_lite", "log": f"{out}/engine.log", "port": int(port), "thinking": "on", "effort": "high",
        "backend": "hip", "gpu": 0}
 if vision == "1":
+    vis = os.environ.get("VISION_CPU_EXE") or vis
     cfg["vision"] = {"exe": vis, "mmproj": f"{m}/mmproj-BF16.gguf", "model": trunk, "gpu": False,
-                     "max_tokens": 300, "threads": 6}
+                     "max_tokens": 2048, "threads": 6}
+    if os.environ.get("VISION_GPU") == "1":   # big pictures: the GPU reader, in VRAM the expert cache lends for the encode only (needs --vram-elastic)
+        cfg["vision"].update(exe=os.environ.get("VISION_GPU_EXE") or vis + "-hip", cpu_exe=vis, gpu=True, elastic=True, elastic_release=True,
+                             elastic_mib=int(args[args.index("--vram-reserve-mib") + 1]) + 1664,   # the engine counts from 0, and the start's reserve covers the desktop ROCm does not see
+                             gpu_min_tokens=int(os.environ.get("VISION_GPU_MIN") or 500))
+    if os.environ.get("VIDEO") == "1":   # videos too: needs readers that say VIDEO_PAIR1 (build-q4opt/vision-video), an engine from revision 31 on, and ffmpeg
+        cfg["vision"]["video"] = True
     args.append("--vision")   # the server adds it anyway, with a warning each time it builds the engine's arguments
-import os
 if os.environ.get("DF2_CONFIG") == "1":   # run-qwen4-strata.sh DRAFTER=dflash2: the server's own route for a pack it does not pin (strata_control/drafting.py
     # custom_pack: it adds --draft dflash2 --draft-model --draft-fallback none --draft-tap; hand-set --spec / --draft-conf go in user_args, over its defaults)
     cfg["drafting"] = "dflash2"

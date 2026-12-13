@@ -19,11 +19,21 @@ cmake -S engine -B build-q4opt -G Ninja \
 cmake --build build-q4opt --target strata -j 4
 ```
 
-The default launcher also accepts pictures. Build its CPU image encoder below, or use `VISION=0` at launch for text only.
+The launcher also accepts pictures and videos. Install FFmpeg (including `ffprobe`) for video, or set `VIDEO=0` to disable it. Build the CPU reader below, or use `VISION=0` at launch for text only.
 
 ```sh
 cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-vision --target strata-vision -j 2
+```
+
+For GPU acceleration on larger images and videos, also build the HIP reader. The launcher detects it automatically. Set `VISION_GPU=0` to keep all image processing on the CPU.
+
+```sh
+cmake -S terminal/tools/vision -B build-vision-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_VISION_HIP=ON -DSTRATA_VISION_HIP_ARCHS=gfx1200 \
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm
+cmake --build build-vision-hip --target strata-vision -j 2
 ```
 
 ## Prepare the model once
@@ -58,7 +68,7 @@ After both checksums pass, convert the trunk, the expert pack and the MTP head. 
 .venv/bin/python terminal/tools/qwen4_mtp_rt.py --gguf "$first" --out "$MODEL_DIR/mtp-rt-gsq-native-20261207" --experts native
 ```
 
-For pictures, also download ISTA’s BF16 vision projector.
+For pictures and videos, also download ISTA’s BF16 vision projector.
 
 ```sh
 curl -fL --retry 3 -C - "$ista/mmproj-Qwen4-35B-A3B-BF16.gguf" -o "$MODEL_DIR/mmproj-BF16.gguf"
@@ -80,7 +90,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"What is 6 times 7?"}],"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
 
-The source build (rx9060.17) served both text and an image through this API on the tested machine. The speed runs used rx9060.16 with 512K context headroom and the earlier Unsloth PLE table.
+An earlier source build (rx9060.17) served both text and an image through this API on the tested machine. The speed runs used rx9060.16 with 512K context headroom and the earlier Unsloth PLE table.
 
 Press Ctrl+C in the launcher terminal to stop. Set `PORT=8081` if 8080 is occupied. Use `VISION=0` for text only or `CTX=262144` for a smaller context than the default 524,288 tokens. The launcher finds ISTA’s table in `MODEL_DIR` or its `ngram/` subfolder, preferring BF16 when both formats are present. It also recognizes the standard IQ3_XXS second-shard filename and the previous Unsloth filename. Set `PLE=/path/to/table.gguf` to select a particular file. The launcher uses a systemd user scope to avoid swap when available. `NOSWAP=0` skips that step.
 

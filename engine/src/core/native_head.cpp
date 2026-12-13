@@ -6,6 +6,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
+#include "strata/kernels/head_screen.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -44,6 +45,7 @@ NativeHead::~NativeHead() {
 
 void NativeHead::unload() {
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
+    strata::kernels::head_screen_destroy(screen_); screen_ = nullptr;
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
         if (ev_done_) cudaEventDestroy((cudaEvent_t) ev_done_);
@@ -263,7 +265,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
-        if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
+        if (host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
+            strata::kernels::vhead_bitplane_enabled() &&
             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
             size_t free_b = 0, total_b = 0;
             // Require >= 1.5 GiB VRAM headroom so small-VRAM cards keep their expert slots.
@@ -277,6 +280,14 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             } else {
                 (void) cudaGetLastError();
             }
+        }
+        if (const int bits = strata::kernels::head_screen_bits(); bits != 0 && type_ == 14 && host_ == nullptr &&
+                                                                   !strata::kernels::native_q6_k_packed_enabled()) {
+            const char* k = std::getenv("STRATA_HEAD_SCREEN_K");
+            screen_ = strata::kernels::head_screen_create(weights_, n_in_, n_out_, bits, k != nullptr ? std::atoi(k) : 20);
+            std::fprintf(stderr, "strata: STRATA_HEAD_SCREEN %s: %d bits a weight, the best %d logits a row exact, %.1f MiB of VRAM\n",
+                         screen_ != nullptr ? "on" : "could not start", bits, strata::kernels::head_screen_top_k(screen_),
+                         (double) strata::kernels::head_screen_bytes(n_in_, n_out_, bits) / (1024.0 * 1024.0));
         }
         if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: what the head holds and where
             namespace mf = strata::core::manifest;
@@ -297,6 +308,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 bool NativeHead::to_host(std::string& err) {
     if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked/split stays in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
+    strata::kernels::head_screen_destroy(screen_); screen_ = nullptr;
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
     void* dp = nullptr;

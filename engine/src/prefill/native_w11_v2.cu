@@ -8,7 +8,7 @@ namespace {
 
 // gfx1200. Eight waves cover 64 weight rows and 128 routed tokens.
 // The block decodes a whole GGUF superblock per weight row between barriers.
-template<int WT, bool GU>
+template<int WT, bool GU, bool FLAT = false>
 __global__ void __launch_bounds__(256)
 native_w11_v2_kernel(Batch b, NativeGeom geo, const int32_t* offsets, const uint8_t* act, const int32_t* src, uint8_t* out, float* dm) {
 #if defined(__gfx1200__)
@@ -39,10 +39,12 @@ native_w11_v2_kernel(Batch b, NativeGeom geo, const int32_t* offsets, const uint
     for (int row = first; row < stop; row += R * gridDim.z) {
         const int nrows = min(R, stop - row);
         const uint8_t* brow[2];
+        uint32_t boff[2];
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int r = row + min(32 * wn + nt * 16 + lo, nrows - 1);
-            brow[nt] = act + size_t(GU ? src[r] : r) * (K / 64 * AB);
+            if constexpr (FLAT) boff[nt] = uint32_t(GU ? src[r] : r) * (K / 64 * AB);
+            else brow[nt] = act + size_t(GU ? src[r] : r) * (K / 64 * AB);
         }
         float acc[2][2][8] = {};
         for (int sb = 0; sb < K / 256; ++sb) {
@@ -68,10 +70,22 @@ native_w11_v2_kernel(Batch b, NativeGeom geo, const int32_t* offsets, const uint
                 float dx[2];
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
-                    const uint8_t* p = brow[nt] + (sb * 4 + group / 2) * AB;
-                    const auto* q = reinterpret_cast<const uint2*>(p + (group % 2) * 32 + hi * 8);
-                    b0[nt] = nw_v(q[0]); b1[nt] = nw_v(q[2]);
-                    dx[nt] = reinterpret_cast<const float*>(p + 64)[group % 2];
+                    if constexpr (FLAT) {
+                        // A scalar activation base plus two byte offsets per lane. Keep
+                        // the compiler from rebuilding 64-bit pointers for each group.
+                        const int block = (sb * 4 + group / 2) * AB;
+                        uint32_t qo = boff[nt] + block + (group % 2) * 32 + hi * 8;
+                        uint32_t ds = boff[nt] + block + (group % 2) * 4;
+                        asm("" : "+v"(qo), "+v"(ds));
+                        const auto* q = reinterpret_cast<const uint2*>(act + qo);
+                        dx[nt] = *reinterpret_cast<const float*>(act + ds + 64);
+                        b0[nt] = nw_v(q[0]); b1[nt] = nw_v(q[2]);
+                    } else {
+                        const uint8_t* p = brow[nt] + (sb * 4 + group / 2) * AB;
+                        const auto* q = reinterpret_cast<const uint2*>(p + (group % 2) * 32 + hi * 8);
+                        b0[nt] = nw_v(q[0]); b1[nt] = nw_v(q[2]);
+                        dx[nt] = reinterpret_cast<const float*>(p + 64)[group % 2];
+                    }
                 }
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
@@ -150,12 +164,12 @@ native_w11_v2_kernel(Batch b, NativeGeom geo, const int32_t* offsets, const uint
 #endif
 }
 
-template<bool GU>
+template<bool GU, bool FLAT = false>
 void launch_product(const Batch& b, const NativeGeom& g, const int32_t* offsets, int64_t n, int experts,
                     const uint8_t* act, const int32_t* src, uint8_t* out, float* dm, cudaStream_t stream) {
     const unsigned partitions = (unsigned) std::clamp<int64_t>((n / experts + 127) / 128, 1, 8);
     const dim3 grid((GU ? GU_ROWS_N : D_ROWS_N) / 64, b.e1 - b.e0, partitions);
-#define W11_LAUNCH(T) native_w11_v2_kernel<T, GU><<<grid, NW_THREADS, 0, stream>>>(b, g, offsets, act, src, out, dm)
+#define W11_LAUNCH(T) native_w11_v2_kernel<T, GU, FLAT><<<grid, NW_THREADS, 0, stream>>>(b, g, offsets, act, src, out, dm)
     switch (GU ? g.gu_type : g.d_type) {
         case T_IQ2_XXS: W11_LAUNCH(T_IQ2_XXS); break;
         case T_IQ2_XS:  W11_LAUNCH(T_IQ2_XS);  break;
@@ -169,6 +183,18 @@ void launch_product(const Batch& b, const NativeGeom& g, const int32_t* offsets,
 
 void w11_v2_product(bool gu, const Batch& b, const NativeGeom& g, const int32_t* offsets, int64_t n, int experts,
                     const uint8_t* act, const int32_t* src, uint8_t* out, float* dm, cudaStream_t stream) {
+#if defined(STRATA_RX9060_Q4)
+    const char* flat = std::getenv("STRATA_PF_W11_FLAT");
+    // Bound both strides by the larger one. Even the layer-major walk's
+    // nonlocal source indices fit (at most 65,280 tokens per chunk).
+    if (flat && std::strcmp(flat, "1") == 0 && n <= UINT32_MAX / (GU_ROWS_K / 64 * AB)) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) std::fprintf(stderr, "strata prefill: STRATA_PF_W11_FLAT on (32-bit activation offsets)\n");
+        if (gu) launch_product<true, true>(b, g, offsets, n, experts, act, src, out, dm, stream);
+        else launch_product<false, true>(b, g, offsets, n, experts, act, src, out, dm, stream);
+        return;
+    }
+#endif
     if (gu) launch_product<true>(b, g, offsets, n, experts, act, src, out, dm, stream);
     else launch_product<false>(b, g, offsets, n, experts, act, src, out, dm, stream);
 }

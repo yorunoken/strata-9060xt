@@ -92,6 +92,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     HIGH_EFFORT,
     HOLD_KEY,
     IMAGE_PAD,
+    VIDEO_PAD,
     IM_END,
     KEEPALIVE_S,
     KEEP_CKPT_KEY,
@@ -118,6 +119,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     STALL_IO_EPS_B,
     V1_V1_ALIASES,
     VISION_START,
+    VISION_END,
     _timeout_env,
     engine_frozen,
     fit_floor,
@@ -130,6 +132,11 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     rttime_limit_note,
     write_temporary,
 )
+# Strix Halo Q4 opt-in (STRATA_HALO_Q4=1): enable BCO joint multi-slot prefill when STRATA_COALESCE_PREFILL is unset.
+if COALESCE_PREFILL == 0 and not os.environ.get("STRATA_COALESCE_PREFILL") and os.environ.get("STRATA_HALO_Q4") not in (None, "", "0", "false", "off", "no"):
+    from strata_control import qwen4_family as _q4f   # the card check of the engine's guard (a Strix Halo 8060S): nothing on any other machine
+    if _q4f.halo_q4_active():
+        COALESCE_PREFILL = 16
 from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file split)
     Detokenizer,
     NO_LINE,
@@ -330,7 +337,8 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
+                            forced_call, images_of, literal_tags, mark_think_literals, media_of, openai_to_messages, require_messages,
+                            videos_of,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
@@ -394,7 +402,9 @@ def popen(what: str, args: list, role: str = "engine", **kw):
 
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
-ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+# The RX launcher can have several GiB of parked chats to write to an HDD on shutdown.
+ENGINE_QUIT_WAIT_S = 60 if os.environ.get("STRATA_SERVE_TERM_QUIT") == "1" else 20
+ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 5, 20
 
 
 def end_leftover_engines(exe: str) -> None:
@@ -3370,6 +3380,9 @@ class Vision:
         self.cpu_only = not cfg.get("gpu")              # a CPU reader by choice: an on-demand start asks the expert cache for nothing
         self.cpu_note = None                            # why, in words for the person (strata_control/reader_room.py), when the card had no room
         self.reader = None                              # "own" (Strata's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
+        self.supports_video_pair = False                # True when strata-vision advertises VIDEO_PAIR1 (native 2-tap temporal Conv3D ENCV)
+        self.ready_seen = False                         # a READY line was read: supports_video_pair is known
+        self.video = cfg.get("video") is True           # opt-in: the vision section's "video": true (`strata launch --video on`)
         self.proc = None
         self.stopped = True
         self.lock = threading.RLock()
@@ -3379,6 +3392,8 @@ class Vision:
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
+        self.elastic_release = self.elastic and cfg.get("elastic_release") is True
+        self.gpu_min_tokens = int(cfg.get("gpu_min_tokens") or 0) if self.elastic else 0
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         if not lazy and not self.elastic:
@@ -3545,6 +3560,8 @@ class Vision:
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
+        self.supports_video_pair = "VIDEO_PAIR1" in words[3:]
+        self.ready_seen = True
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -3641,10 +3658,42 @@ class Vision:
         try:
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                return all(self.key_of(src)[0] in self.cache for src in sources)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
+
+    def key_of(self, src) -> tuple[str, bytes]:
+        """The cache key of a picture (bytes, a data: URL or a path) or of a video's frame pair (video.VideoPair), and the
+        normalized picture (a pair's first frame).  Hex: the engine reads its start as a number (img_keys)."""
+        if hasattr(src, "frame1"):
+            b0, b1 = self.normalize(src.frame0), self.normalize(src.frame1)
+            return hashlib.sha256(b"pair\0" + hashlib.sha256(b0).digest() + hashlib.sha256(b1).digest()).hexdigest()[:32], b0
+        data = self.normalize(src if isinstance(src, bytes) else self.load(src))
+        return hashlib.sha256(data).hexdigest()[:32], data
+
+    def uncached_work(self, sources: list) -> tuple[int, int]:
+        """Distinct pictures (or frame pairs) the reader will see, and their estimated tokens. The caller holds the batch lock."""
+        self._ensure_dir()
+        seen = set()
+        tokens = 0
+        for src in sources:
+            try:
+                key, data = self.key_of(src)
+            except (ValueError, OSError):
+                key, data = src, None                    # encode() reports the error, or a tool picture becomes a note
+            if key in self.cache or key in seen:
+                continue
+            seen.add(key)
+            try:
+                import io
+                from PIL import Image
+                with Image.open(io.BytesIO(data), formats=PICTURE_FORMATS) as im:
+                    w, h = im.size
+                estimate = round(w / 32) * round(h / 32)
+                tokens += min(estimate, self.max_tokens) if self.max_tokens else estimate
+            except Exception:  # noqa: BLE001 - Pillow is optional, and some headers are unreadable
+                tokens += self.max_tokens
+        return len(seen), tokens
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
@@ -3742,11 +3791,16 @@ class Vision:
         return out.getvalue()
 
     def _trim_cache(self):
-        """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
-        while len(self.cache) > 64:
+        """The caller holds self.lock; drop the oldest files over the bound once no batch still needs their paths."""
+        while self._cache_over():
             old = next(iter(self.cache))
             self.cache.pop(old)[0].unlink(missing_ok=True)
 
+    def _cache_over(self) -> bool:
+        """Over 64 encoded files; with video on, also over the tokens of 64 pictures of the largest size: a video is up to
+        384 small frame pairs, and the whole chat is sent again with every turn."""
+        return len(self.cache) > 64 and not (getattr(self, "video", False) and
+                                             sum(n for _, n in self.cache.values()) <= 64 * (self.max_tokens or 1024))
 
     @contextlib.contextmanager
     def batch(self):
@@ -3813,7 +3867,51 @@ class Vision:
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
                 for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= 64:
+                    if not self._cache_over():
+                        break
+                    if str(self.cache[old][0]) not in held:
+                        self.cache.pop(old)[0].unlink(missing_ok=True)
+            return self.cache[key]
+
+    def encode_pair(self, pair, keep=()) -> tuple[Path, int]:
+        """Native 2-frame temporal Conv3D encoding (`ENCV <f0> <f1> <out>`): -> (embeddings file, number of video tokens)."""
+        key, b0 = self.key_of(pair)
+        b1 = self.normalize(pair.frame1)
+        with self.lock:
+            if self._ensure_dir() and self.alive():
+                self.restart()
+            if key in self.cache:
+                self.cache[key] = self.cache.pop(key)
+                return self.cache[key]
+            if self.proc is None or self.proc.stdin is None:
+                raise ValueError("the picture reader is not running")
+            if not self.supports_video_pair:
+                raise ValueError("this strata-vision binary does not support native video pairs (VIDEO_PAIR1)")
+            f0 = self.dir / f"{key}_0.img"
+            f1 = self.dir / f"{key}_1.img"
+            out = self.dir / f"{key}.sve"
+            f0.write_bytes(b0)
+            f1.write_bytes(b1)
+            try:
+                self.proc.stdin.write(f"ENCV {f0.name} {f1.name} {out.name}\n")
+                self.proc.stdin.flush()
+                try:
+                    line = self._readline(VISION_ENCODE_S, "the video frame pair could not be read").strip()
+                except RuntimeError as e:
+                    self.stopped = True
+                    raise ValueError(str(e)) from None
+            finally:
+                f0.unlink(missing_ok=True)
+                f1.unlink(missing_ok=True)
+            if not line.startswith("OK"):
+                raise ValueError("the video frame pair could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                                "the vision encoder stopped"))
+            self.cache[key] = (out, int(line.split()[1]))
+            self.warn_if_over_limit(self.cache[key][1])
+            if not self.cache_batches:
+                held = {str(p) for p in keep} | {str(out)}
+                for old in list(self.cache):
+                    if not self._cache_over():
                         break
                     if str(self.cache[old][0]) not in held:
                         self.cache.pop(old)[0].unlink(missing_ok=True)
@@ -3848,7 +3946,8 @@ class Vision:
                 pass
         for pipe in (proc.stdin, proc.stdout):
             if pipe is not None:
-                pipe.close()
+                with contextlib.suppress(BrokenPipeError):  # SIGTERM may have already stopped the vision reader
+                    pipe.close()
         self.stopped = True
 
     def shutdown(self):
@@ -3977,6 +4076,11 @@ def drafting_vram_mib(cfg: dict, backend: str | None, archs) -> float | None:
         arch = str((list(archs or [""]) or [""])[0]).lower()
         if len(gl) > 1 or arch in HIP_IGPU_ARCHS or arch == "sm_121":
             return None
+        if backend == "sycl":                                # Intel Arc: an iGPU that shares the computer's memory counts as "not known" (Auto then starts plain, qwen4_fit.mtp_auto_off_build)
+            from serve.telemetry import gpu_reader
+            g = gpu_reader((gl or [0])[0], amd=False)
+            if g.ok() and (g.read() or {}).get("unified"):
+                return None
         got = gpu_vram_mib(gl or [0], hip=(backend == "hip"))
         return float(next(iter(got.values()))) if got else None
     except Exception:                                        # noqa: BLE001 - an unreadable card keeps the plain 0.35, never stops a start
@@ -3989,7 +4093,7 @@ def mtp_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -
     should), the choice was not DFlash2, or the MTP arguments are the same. Builds the arguments without any line or note (engine_args announce=False)."""
     if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
         return None
-    if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg:
+    if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
     try:
         first = engine_args(cfg, exe, announce=False)
@@ -4007,7 +4111,7 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
     if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
         return None
-    if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg:
+    if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg or drafting.q4_lite_draft_mode(cfg) == "dflash2":
         return None
     try:
         first = engine_args(cfg, exe, announce=False)
@@ -4130,6 +4234,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if announce:
             print("[strata] This engine does not support spreading prompt cache checkpoints, so it uses its usual checkpoint policy.", flush=True)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
+    if qwen4_kind.is_qwen4(cfg):                            # #8413: a Windows PC keeps RAM free from the parked conversations too (the GGUF build's engine; any other start is as it was)
+        engine_exe = exe or cfg.get("exe")
+        args = qwen4_kind.ram_floor_args(cfg, args, takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None)
     args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce)
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
@@ -4424,6 +4531,9 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    qwen4_kind.with_exact_default_env(cfg, env)      # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
+    if qwen4_kind.is_qwen4(cfg):                     # #8413: a Windows start of the GGUF build keeps RAM free for the system (STRATA_RAM_KEEP_GIB; a value of the person's stays)
+        qwen4_kind.with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
     # the user already set OMP_NUM_THREADS explicitly.
     pw = _configured_pool_workers(cfg)
@@ -4431,6 +4541,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["OMP_NUM_THREADS"] = str(pw)
     # 0.2.17 (owner 11-19): the route tail skip is Off unless the person turned it on (STRATA_ROUTE_TAIL_SKIP=7 in the config or in their own environment).
     # The engine's own rule for an unset value is rank 7, so an unset one is set to 0 here, for a config made before 0.2.17 too.
+    qwen4_kind.with_verify_async_env(cfg, env)       # #7967: a Windows Radeon RX 9000 launches the verify window from a helper thread (a value of the person's stays)
     speed_switches.engine_env_defaults(env)
     pre26_metal_defaults(env, cfg)
     # Strict offline reaches children through the environment, because a tool subprocess or a model
@@ -5063,6 +5174,33 @@ class Service:
             return True
         return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
+    def has_video(self) -> bool:
+        """Whether this server reads videos: opt-in ("video": true in the config's vision section, which
+        `strata launch --video on` writes), and a picture reader with native 2-tap temporal pairs (VIDEO_PAIR1)."""
+        v = self.vision
+        # an on-demand reader that has not started yet has not said VIDEO_PAIR1: video counts as on until it has
+        # (a reader without it then answers a video with a 400 that says so, Vision.encode_pair)
+        return bool(v is not None and getattr(v, "video", False)
+                    and (getattr(v, "supports_video_pair", False) or not getattr(v, "ready_seen", True)))
+
+    def _refuse_videos_that_cannot_fit(self, ids: list[int], opened: list, encoded_ids) -> None:
+        """A ContextOverflow before any video is decoded or encoded, when the fewest tokens the videos can make
+        (video.OpenedVideo.tokens_at_least: the frame size, the reader's --max-tokens, the pairs sampling gives at
+        least) leave no room to answer.  Pictures count one token each here: the full check after encoding stays."""
+        ctx = self.engine.max_context if self.engine.max_context > 0 else getattr(self.engine, "known_ctx", 0)
+        if ctx <= 0:
+            return
+        limit = getattr(self.vision, "max_tokens", 0) or 0
+        marker = len(self.tok.encode("<0.0 seconds>", parse_special=False)) + 2      # the timestamp, start and end
+        # each video's <|vision_start|><|video_pad|><|vision_end|> in the prompt becomes its pairs
+        at_least = len(ids) + sum(v.tokens_at_least(limit, marker) - 3 for v in opened)
+        if ctx - CTX_SLACK - at_least < 1:
+            self.forget_prompt(encoded_ids)
+            raise ContextOverflow("request exceeds the context window: "
+                                  f"prompt (at least {at_least} tokens, {len(opened)} video(s) counted before decoding) "
+                                  f"leaves no room to answer in the context ({ctx}); requests are never truncated; "
+                                  f"send a shorter or smaller video, or a lower fps", prompt=at_least, context=ctx)
+
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
         for every level (0: none); else the level's own (INKLING_BUDGET_BY_EFFORT)."""
@@ -5146,7 +5284,7 @@ class Service:
         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
 
-    def _vision_up(self):
+    def _vision_up(self, cpu=False, timed=False):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
         cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
         warm-up, a few seconds).  If the cache cannot shrink (an engine without --vram-elastic, the resident low-RAM mode)
@@ -5154,23 +5292,26 @@ class Service:
         it just starts, and the cache is not asked."""
         v = self.vision
         if not getattr(v, "elastic", False) or v.alive():
-            return
-        if getattr(v, "cpu_only", False):               # a CPU reader needs no VRAM, so the cache is not asked
-            t0 = time.time()
+            return 0.0
+        if getattr(v, "cpu_only", False) or (cpu and v.use_cpu()):
+            t0 = time.monotonic()
             try:
                 v.restart()
             except Exception as e:
                 raise EngineDied(f"the image encoder failed to start: {e}") from e
-            print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s, on the CPU", flush=True)
-            return
+            if not timed:
+                print(f"[strata] images: the image encoder started in {time.monotonic() - t0:.1f} s, on the CPU", flush=True)
+            return 0.0
+        before = time.monotonic()
         if self.loaded() and not self._engine_has_vram_command():
             self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
         if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
             try:
                 out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
                 self.vision_held = True
-                print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
-                      f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+                if not timed:
+                    print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
+                          f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
             except ValueError as e:
                 self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
                 note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
@@ -5180,22 +5321,21 @@ class Service:
             self._vision_room_check(v, "")
         if self.vision_held:
             time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
-        free0, t0 = self.free_vram_mib(), time.time()
+        shrink = time.monotonic() - before
+        if not timed:
+            free0, t0 = self.free_vram_mib(), time.time()
         try:
             v.restart()
         except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
             raise EngineDied(f"the image encoder failed to start: {e}") from e
-        free1 = self.free_vram_mib()
-        took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
         on_cpu = getattr(v, "on_cpu", False)
-        print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
-        if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-            # the CPU reader needs no VRAM: the cache takes back what it made room for
-            try:
-                self.engine.vram(self._engine_reserve())
-            except ValueError as e:
-                print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
-            self.vision_held = False
+        if not timed:
+            free1 = self.free_vram_mib()
+            took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
+            print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
+        if on_cpu:
+            self._vision_grow()
+        return shrink
 
     def _vision_room_check(self, v, note: str):
         """The expert cache cannot make room: the GPU reader goes into the VRAM that is free, if that is READER_NEEDS_MIB, else the
@@ -5208,6 +5348,26 @@ class Service:
         elif note:
             print(f"[strata] images: the expert cache did not make room for the image encoder{note}; starting it anyway", flush=True)
 
+    def _vision_grow(self) -> str:
+        if not self.vision_held:
+            return ""
+        if not hasattr(self.engine, "vram") or not self.loaded():
+            self.vision_held = False         # an engine that died or unloaded starts again with its whole cache
+            return ""
+        try:
+            out = self.engine.vram(self._engine_reserve())
+        except Exception as e:  # keep the loan outstanding for the idle thread
+            print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
+            return ""
+        self.vision_held = False
+        return (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
+                f"{out.get('expert_cache_full_mib')} MiB)")
+
+    def _vision_stop(self) -> str:
+        """The caller holds the FIFO. Unload keeps the encoded files for the prompt."""
+        self.vision.unload()
+        return self._vision_grow()
+
     def _vision_idle_down(self, force: bool = False) -> str:
         """An elastic encoder idle for elastic_idle_s (or force) stops, and the expert cache takes its VRAM back:
         "down", "busy" (a request holds the turn, or a picture came more recently) or "nothing" (not elastic or not
@@ -5215,21 +5375,19 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False) or not (self.vision_held or v.alive()):
             return "nothing"
-        if not force and time.time() - self.last_image_at < v.elastic_idle_s:
+        if not force and not getattr(v, "elastic_release", False) and time.time() - self.last_image_at < v.elastic_idle_s:
             return "busy"
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
-            v.unload()
-            back = ""
-            if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-                out = self.engine.vram(self._engine_reserve())
-                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
-                        f"{out.get('expert_cache_full_mib')} MiB)")
+            back = self._vision_stop()
+            if getattr(v, "elastic_release", False):
+                if back:
+                    print(f"[strata] images: retried returning VRAM{back}", flush=True)
+                return "down"
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
             print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
                   flush=True)
-            self.vision_held = False
             return "down"
         finally:
             self.fifo.release()
@@ -5238,8 +5396,9 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False):
             return
-        print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
-              f"without one", flush=True)
+        if not getattr(v, "elastic_release", False):
+            print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
+                  f"without one", flush=True)
 
         def loop():
             while True:
@@ -5910,7 +6069,7 @@ class Service:
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": getattr(self, "requested_slots", max(1, int(getattr(self.engine, "batch", 0) or 0)))},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
-            "vision": {"enabled": images, "available": images, "error": None},
+            "vision": {"enabled": images, "available": images, **({"video": True} if self.has_video() else {}), "error": None},
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
@@ -5995,7 +6154,62 @@ class Service:
         finally:
             self.fifo.release()
 
-    def _note_unreadable_tool_images(self, messages, cancel=None):
+    @contextlib.contextmanager
+    def _vision_turn(self, images):
+        """Start at most one reader under the caller's FIFO, and release it before the prompt."""
+        v = self.vision
+        release = getattr(v, "elastic_release", False)
+        threshold = getattr(v, "gpu_min_tokens", 0)
+        if not (release or threshold):
+            if not (hasattr(v, "all_cached") and v.all_cached(images)):
+                self._vision_up()
+            yield
+            return
+        count, tokens = v.uncached_work(images)
+        if not count:
+            print(f"[strata] images: cache, {len(images)} picture(s), 0 new tokens, "
+                  "shrink 0 s, start 0 s, encode 0 s, stop + grow 0 s", flush=True)
+            yield
+            return
+        cpu = tokens < threshold and v.cpu_spawn is not None
+        shrink = stop = 0.0
+        encoding = None
+        before = time.monotonic()
+        try:
+            if v.alive() and v.on_cpu != cpu:
+                self._vision_stop()
+                stop = time.monotonic() - before
+            shrink = self._vision_up(cpu=cpu, timed=True)
+            encoding = time.monotonic()
+            yield
+        finally:
+            done = time.monotonic()
+            reader = "CPU" if v.cpu_only or v.on_cpu else "GPU"
+            start = (encoding or done) - before - stop - shrink
+            if release:
+                self._vision_stop()
+                stop += time.monotonic() - done
+            print(f"[strata] images: {reader}, {count} picture(s), {tokens} estimated tokens, "
+                  f"shrink {shrink:.3f} s, start {start:.3f} s, encode {done - (encoding or done):.3f} s, "
+                  f"stop + grow {stop:.3f} s", flush=True)
+
+    def _encode_media(self, media_plan, cancel=None) -> list[list[tuple[Path, int]]]:
+        """Each image's and each video's (embeddings file, tokens), one a frame pair.  The caller holds the reader's turn."""
+        v = self.vision
+        if all(kind == "image" for kind, _ in media_plan):
+            images = [src for _, src in media_plan]
+            return [[rec] for rec in (v.encode_all(images, cancel) if hasattr(v, "encode_all") else [v.encode(src) for src in images])]
+        out, keep = [], []
+        for kind, got in media_plan:
+            out.append([])
+            for src in [got] if kind == "image" else got:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                out[-1].append(v.encode(src, keep=keep) if kind == "image" else v.encode_pair(src, keep=keep))
+                keep.append(out[-1][-1][0])
+        return out
+
+    def _note_unreadable_tool_images(self, messages, cancel=None, pending=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
@@ -6019,9 +6233,10 @@ class Service:
                             raise ValueError("offline mode cannot download an image URL")
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
-                        if self.vision is not None:
-                            with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
+                        if pending is not None:
+                            pending.append((content, n, src))   # share the reader choice and warm-up with the user's pictures
+                        elif self.vision is not None:
+                            with self._turn(cancel), self._vision_turn([src]):
                                 self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
@@ -6029,9 +6244,13 @@ class Service:
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
-                    print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
-                    content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
+                    self._omit_tool_image(content, n, why)
         return fetched
+
+    @staticmethod
+    def _omit_tool_image(content, n, why):
+        print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
+        content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
 
     def forget_prompt(self, ids):
         if self.prompts is not None:
@@ -6064,19 +6283,29 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
-        fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        ids = held_prefix(self.tok, ids, list(self.reply_streams))
-        if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
-            ids = ids + self.tok.encode(force, parse_special=True)
+        pending = [] if getattr(self.vision, "elastic_release", False) or getattr(self.vision, "gpu_min_tokens", 0) else None
+        fetched = self._note_unreadable_tool_images(messages, cancel, pending)
+
+        def prompt_ids():
+            encoded_ids = self.encode_prompt(messages, tools, kwargs)
+            ids = held_prefix(self.tok, encoded_ids, list(self.reply_streams))
+            if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+                ids = ids + self.tok.encode(force, parse_special=True)
+            return ids, encoded_ids
+
+        if not pending:
+            ids, encoded_ids = prompt_ids()
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
-        had_images = bool(images)
+        videos = videos_of(messages)
+        had_images = bool(images or videos)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
         q4s_pictures = bool(images) and getattr(self, "q4s", False)      # Qwen4 on strata-q4-lite: the engine reads the pictures (INFO images=1), like Ling-3.2-Air; `image=<path>` keys
+        if videos and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "q4s", False)):
+            raise ValueError("native video input is not supported by this model family")
         if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or q4s_pictures):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite): in-process engine reads pictures directly (INFO images=1)
             kind_mod = inkling_kind if self.inkling else ling32_kind if (getattr(self, "ling32", False) or q4s_pictures) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
@@ -6120,12 +6349,21 @@ class Service:
             else:
                 self.embeddings.hy4 = written
             images = []
-        if images:
+        media_plan: list[tuple[str, object]] = []
+        if images or videos:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
-                                 "'vision'), so it cannot read images")
+                                 "'vision'), so it cannot read images or videos")
+            if videos and isinstance(self.vision, Hy4FlashPictures):
+                raise ValueError("native video input is not supported by this vision backend")
+            if videos and not self.has_video():
+                raise ValueError("video input is off on this server (it is opt-in: start it with `strata launch "
+                                 "--video on`, or set \"video\": true in the config's vision section)"
+                                 if not getattr(self.vision, "video", False) else
+                                 "this server's picture reader cannot read videos (it needs a strata-vision with "
+                                 "native video pairs, VIDEO_PAIR1)")
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
             def fetch(src):
@@ -6133,46 +6371,106 @@ class Service:
                     raise ClientGone()
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
-            images = [fetch(src) for src in images]
+            if pending:
+                fetched.update((src, fetch(src)) for src in images if src.startswith(("http://", "https://")))
             if isinstance(self.vision, Hy4FlashPictures):
+                images = [fetch(src) for src in images]
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
                 images = []
                 gguf_images = True
-        if images:
+            else:
+                sampled = []                            # each video's frame pairs, in prompt order
+                if videos:
+                    from serve import video as video_mod
+                    if pending:
+                        ids, encoded_ids = prompt_ids()
+                    with contextlib.ExitStack() as videos_open:
+                        # every video is copied and probed first, and none is decoded or encoded when even the fewest
+                        # tokens they can make do not fit: a 400 in a moment, not after a minute of decoding
+                        opened = []
+                        for item in videos:
+                            if cancel is not None and cancel.is_set():
+                                raise ClientGone()
+                            opened.append(videos_open.enter_context(video_mod.opened_video(
+                                item["source"], fps=item.get("fps"), offline=self.offline)))
+                        self._refuse_videos_that_cannot_fit(ids, opened, encoded_ids)
+                        for v in opened:
+                            if cancel is not None and cancel.is_set():
+                                raise ClientGone()
+                            sampled.append(video_mod.sample_opened(v))
+
+                def plan():
+                    pairs = iter(sampled)
+                    return [(item["type"], fetch(item["source"]) if item["type"] == "image" else next(pairs))
+                            for item in media_of(messages)]
+                media_plan = plan()
+        if media_plan:
             pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+            vpad = self.tok.encode(VIDEO_PAD, parse_special=True)[0] if videos else None
             start = self.tok.encode(VISION_START, parse_special=True)[0]
+            vend = self.tok.encode(VISION_END, parse_special=True)[0]
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
-        with (self._turn(cancel) if images else contextlib.nullcontext()), \
-                (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
-            if images:
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                    self._vision_up()
+        with (self._turn(cancel) if media_plan else contextlib.nullcontext()), \
+                (self.vision.batch() if media_plan and hasattr(self.vision, "batch") else contextlib.nullcontext()):
+            if media_plan:
                 try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
+                    with self._vision_turn([src for kind, got in media_plan for src in ([got] if kind == "image" else got)]):
+                        if pending:
+                            for content, n, src in pending:
+                                if cancel is not None and cancel.is_set():
+                                    raise ClientGone()
+                                try:
+                                    self.vision.encode(src)
+                                except (ValueError, OSError, RuntimeError) as e:
+                                    self._omit_tool_image(content, n, e)
+                            media_plan = plan()
+                        encoded = self._encode_media(media_plan, cancel)
+                except EngineDied as e:
+                    if not pending or len(pending) != len(media_plan):
+                        raise
+                    for content, n, src in pending:
+                        self._omit_tool_image(content, n, e)
+                    media_plan = encoded = []
                 finally:
                     self.last_image_at = time.time()
-                # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-                # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-                # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-                literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-                out, k = [], 0
-                for j, t in enumerate(ids):
-                    if t == pad and j > 0 and ids[j - 1] == start:
-                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                        if k == len(encoded):
-                            raise ValueError("the prompt and its images do not match")
-                        out += [pad] * encoded[k][1]
+                if pending:
+                    ids, encoded_ids = prompt_ids()
+                    had_images = bool(media_plan)
+            if media_plan:
+                # one <|image_pad|> per image -> one per image token; one <|video_pad|> per video -> its frame pairs, each
+                # `<t.s seconds><|vision_start|><|video_pad|>*n<|vision_end|>`.  Only the markers the template writes (right after
+                # <|vision_start|>) are media: the same text inside a message (an agent reading these docs, #150) is kept as plain
+                # text, or it took an image's place and the counts no longer matched.
+                literal = {pad: self.tok.encode(IMAGE_PAD, parse_special=False)}
+                if vpad is not None:
+                    literal[vpad] = self.tok.encode(VIDEO_PAD, parse_special=False)
+                out, k, j = [], 0, 0
+                while j < len(ids):
+                    t = ids[j]
+                    if t in literal and j > 0 and ids[j - 1] == start:
+                        # more markers than media: text parts that cut both markers apart (the literal marks keep whole ones text)
+                        if k == len(encoded) or (media_plan[k][0] == "video") != (t == vpad):
+                            raise ValueError("the prompt and its images or videos do not match")
+                        if t == pad:
+                            out += [pad] * encoded[k][0][1]
+                        else:
+                            out.pop()                       # each pair writes its own start and end
+                            for (_, n), pair in zip(encoded[k], media_plan[k][1]):
+                                out += self.tok.encode(f"<{pair.timestamp_s:.1f} seconds>", parse_special=False) + [start] + [vpad] * n + [vend]
+                            if j + 1 < len(ids) and ids[j + 1] == vend:
+                                j += 1
                         k += 1
-                    elif t == pad:
-                        out += literal
+                    elif t in literal:
+                        out += literal[t]
                     else:
                         out.append(t)
+                    j += 1
                 if k != len(encoded):
-                    raise ValueError("the prompt and its images do not match")
+                    raise ValueError("the prompt and its images or videos do not match")
+                encoded_records = [rec for item in encoded for rec in item]
                 ids = out
             ctx = self.engine.max_context
             if ctx <= 0:
@@ -6219,17 +6517,17 @@ class Service:
                 print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
                       f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
                 max_new = max(1, room)          # a shorter completion beats a 400 (the default)
-            if images:
-                # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
+            if media_plan:
+                # The request's images/video pairs in one file for GENI (~10 MB a picture), written once nothing above refuses the
                 # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
                 # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
+                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded_records))
                 self.embeddings.path = combined             # first, so a half-written one is found as well
                 # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
                 # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
                 # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-                self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-                write_temporary(combined, [p for p, _ in encoded])
+                self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded_records]
+                write_temporary(combined, [p for p, _ in encoded_records])
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
         if (req is not None and "strata_prefix" not in req and self.inkling and not had_images and
@@ -6319,6 +6617,15 @@ class Service:
                 return self.tok.encode(text, parse_special=True, plain=plain)
             return self.tok.encode(text, parse_special=True)
 
+        def safe_head_ids(msgs):
+            """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
+            head that holds only the system message, and the app marks exactly that head on the first turn of an agent chat.  The request goes on without a pinned prefix, said in the log."""
+            try:
+                return head_ids(msgs)
+            except ValueError as e:                           # TemplateRequestError is one; so is any refusal of the template's raise_exception
+                print(f"[strata] strata_prefix {what} ignored: the chat template does not render that part of the conversation alone ({e})", flush=True)
+                return None
+
         if "tokens" in spec:
             n = spec["tokens"]
         elif "messages" in spec:
@@ -6327,7 +6634,9 @@ class Service:
                 print(f"[strata] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and the "
                       "prefix must leave at least the last one", flush=True)
                 return {}
-            head = head_ids(messages[:k])
+            head = safe_head_ids(messages[:k])
+            if head is None:
+                return {}
             n = lcp(head, ids)
         else:
             i, chars = spec["message"], spec["chars"]
@@ -6336,7 +6645,9 @@ class Service:
                 print(f"[strata] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
                 return {}
             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
-            head = head_ids(cut)
+            head = safe_head_ids(cut)
+            if head is None:
+                return {}
             n = lcp(head, ids)
         if n < 1 or n >= len(ids) - 1:
             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
@@ -8286,7 +8597,7 @@ def make_handler(svc: Service):
             elif path in ("/health", "/api/health"):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "family": svc.family,
-                                 "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                                 "images": svc.has_vision(), **({"video": True} if svc.has_video() else {}), "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
                                  "loaded": svc.loaded(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
@@ -8334,7 +8645,8 @@ def make_handler(svc: Service):
                              "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
                              "limit": {"context": ctx, "output": cap},
                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
-                             "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
+                             "architecture": {"input_modalities": (["text", "image", "video"] if svc.has_video()
+                                                                    else ["text", "image"] if svc.has_vision() else ["text"]),
                                               "output_modalities": ["text"]}}
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
@@ -8660,7 +8972,7 @@ def make_handler(svc: Service):
                      "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
-                     "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
+                     "modalities": {"vision": svc.has_vision(), **({"video": True} if svc.has_video() else {})}, "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded()}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
