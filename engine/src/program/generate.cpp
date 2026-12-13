@@ -2120,7 +2120,7 @@ static strata::core::GpuPauseIdle g_gpu_pause_idle;
 /// --conversation-spill-persist keeps across restarts).  Only an engine of the same identity reads an image back, and
 /// STRATA_VERSION stays the same across this fork's builds: bump this with every engine change (AGENTS.md), so a new build
 /// never restores an image an older one wrote.  Not in --version or the READY line (setup and the server read those).
-constexpr const char* kForkRev = "rx9060.31";
+constexpr const char* kForkRev = "rx9060.32";
 constexpr int64_t kVramSafeMib =
 #ifdef _WIN32
     1024;   // WDDM pages instead of failing (docs/DETAILS.md, the sysmem fallback): the line #2065 fell below
@@ -15131,6 +15131,9 @@ int main(int argc, char** argv) {
         CheckpointPool ckpt_pool(ckpt_pool_env() || slot_ckpt_move_env(), ckpt_pool_cap_env());
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
+        // STRATA_CACHE_ROOT_SYSTEM: where this request's leading system turns end (-1 = none).  The retention policy protects the
+        // shortest checkpoint as the root, and a long prompt's chunk ends are saved below the real one, so it is protected by length.
+        int64_t root_ckpt_len = -1;
         // --prefill-pipe: the plan of the prompt segment being read (read_part sets it around its runs), for the
         // checkpoints taken inside it
         ConvCheckpoint::PromptPlan seg_plan;
@@ -16093,10 +16096,13 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < is_tail.size(); ++i) tail_flags[i] = is_tail[i] != 0;
                 // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
                 std::unique_ptr<bool[]> pin_flags;
+                auto keep = [&](const ConvCheckpoint& k) {
+                    return k.pinned || (root_ckpt_len >= 0 && (int64_t) k.ids.size() == root_ckpt_len);
+                };
                 for (const ConvCheckpoint& k : checks)
-                    if (k.pinned) {
+                    if (keep(k)) {
                         pin_flags.reset(new bool[checks.size()]);
-                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
+                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = keep(checks[i]);
                         break;
                     }
                 std::vector<int64_t> lens;
@@ -23971,12 +23977,19 @@ int main(int argc, char** argv) {
                 const char* e = std::getenv("STRATA_CACHE_ROOT_SYSTEM");
                 return e != nullptr && std::atoi(e) != 0;
             }();
+            // It is looked for in every request then: the checkpoint there is kept for as long as the chat goes on
+            // (root_ckpt_len), and a prompt that resumes before it (another folder, another set of tools) also stops there.
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
+            root_ckpt_len = -1;
+            const bool from_start = read_from == 0 || resumed_from0;
+            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (from_start || root_system))
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
                         if (root_system && ids[0] == o.turn_token && ids[(size_t) i + 1] == ids[1]) continue;   // another system turn
-                        if (i >= o.prompt_cache_root) root_at = i;
+                        if (i >= o.prompt_cache_root) {
+                            if (root_system) root_ckpt_len = i;
+                            if (from_start || i > read_from) root_at = i;
+                        }
                         break;
                     }
             static const bool message_checkpoint = [] {

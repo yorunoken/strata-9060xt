@@ -2895,7 +2895,7 @@ the launcher runs. The loose tree's own Qwen4 DFlash2 port gave way to upstream'
 clean up the branches") to github.com/yorunoken/strata-9060xt, branch rx9060-iq3s. The repo's default branch rx9060xt is the slimmed source release of 2026-12-11 and is untouched: it lacks everything after it.
 Branches left here: main, rx9060-iq3s (all work), rx9060-release (= rx9060xt). Deleted, all contained in rx9060-iq3s: rx9060-flip fa5c7cf52, -video f70619914, -elastic a44bb96ab, -fast 0bfccf666,
 -upstream-7db50583 9547d5029, fused-downs 209be8e61, -fast-prefill f0671bedc and -fast-experts 081a239b6 (the last two as equal patches). rx9060-publication 827f07ea9 = tag archive/rx9060-publication.
-Their folders are still there, without a branch.
+Their folders, with old builds and raw logs (Codex's in strata-rx9060-flip/codex too), went to the trash on 2026-12-13 (user); gpuchecks.sh and mall.sh need strata-rx9060-fast and no longer run.
 tools/check on the merged tree, 2026-12-13: docs, snapshot and py-tests (6,202) pass; py-serve 2,861 pass, 1 fails; py-tools 2,737 pass, 3 fail. All four fail the same on untouched v0.2.29 here (test_telemetry_adl
 test_reader_choice, three in test_setup_amd: they expect a machine without this card or ROCm). Not run: cmake-cpu, the app's host-* steps (no node_modules).
 
@@ -2907,3 +2907,30 @@ test_reader_choice, three in test_setup_amd: they expect a machine without this 
 4. Native video: done, see above.
 5. The injection test on Swift: done, 0 of 27, every answer reported the hidden text (the tanarchy table in "Prompt-injection test").
 - 1M context: dropped by the user, not even a benchmark. CTX stays 524288.
+
+## Pi reads a prompt again, 2026-12-13 (user: "after I send a message, if I send another one, sometimes randomly, it takes like 7 seconds for it to read my message"; two causes, both fixed; GPU tests)
+
+From the user's own logs (3,885 requests since 12-09, and Pi's session files): 153 follow-up messages, median wait 0.50 s, 17 over 3 s. Nine of the 17 reused only ~27,000 tokens (Pi's tools) and read
+the rest again: 4-15 s, once 50 s. The others: screenshots on the old CPU picture reader (3.8-6.5 s, outside the engine's count; the GPU reader of last night fixes it), chats read back from the SSD after a
+restart (12.9 s for 170k), tools switched in the middle of one long chat, a few cold disk reads.
+
+1. **The second message (Pi's side).** pi-better-background-tasks 0.22.2 starts its service without waiting. Six of its tools and its prompt section appear only once it answers. A first message sent within ~3 s of
+   opening Pi goes out with 54 tools and the second with 60, so the start of the prompt changes and ~15.8k tokens are read again.
+   Fix: `~/.pi/agent/extensions/wait-for-background-tasks.ts`, NOT in this repo: holds the first message until the service has answered (10 s at most; nothing when the package is missing, Direct or failed).
+   Delete the file to undo it. It relies on the package's status event, so look again after an update of the package.
+   Stand-in server, no GPU: without it 3 of 3 fast starts sent [54, 60] tools, with it 5 of 5 sent [60, 60]. Real qwen4: second message 4.7 / 4.8 s -> 0.4 / 0.3 s to the first words.
+   Cost: the first message waits for the service, ~0.5 s usually, 2.5 s once when the service itself was cold.
+2. **Every new chat (engine, strata.rx32, kForkRev rx9060.32).** STRATA_CACHE_ROOT_SYSTEM's checkpoint at the end of Pi's instructions (43,097 tokens) was only taken when a prompt was read from token 0, and only
+   the shortest checkpoint was protected. So (a) the second folder after a start never got one (the `<cwd>` line differs, the tools before it do not), and (b) a long chat pushed it out. Now it is looked for in
+   every request, taken when the prompt resumes before it, and protected by its length. With STRATA_CACHE_ROOT_SYSTEM off nothing changes. Same Pi chats on both engines, first words after:
+
+   | new chat | rx31 | rx32 | read again |
+   |---|---|---|---|
+   | second folder, after a long chat there | 5.1 s, then 4.8 s | 1.5 s, then 1.3 s | 14,444 -> 78 tokens |
+   | same folder, after one 155k chat and nothing else | 5.3 s | 1.6 s | 14,441 -> 78 tokens |
+   | same folder, short chats before it | 1.2-1.5 s | 1.2-1.5 s | 78 both |
+   | first chat ever in a folder | 4.8 s | 4.8 s | 14,444 both (has to be read once) |
+
+   Temperature 0, the same request: cold and repeated answers are identical on both engines; after a long chat in between, the answer differs from the cold one on both (as before, batch shapes).
+   Launcher defaults on rx32: smoke and both pictures fine. Docs check passes. Not run on rx32: the decode suites (the change is in the checkpoint code only).
+   Test scripts were scratch files; the runs are in runs/pi-first, pi-rx31, pi-rx32, pi-rx31b, pi-rx32b, rx32-final.

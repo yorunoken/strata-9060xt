@@ -8,7 +8,7 @@
 #   --iq3xxs         IQ3_XXS (default, QUANT=iq3_xxs)
 #   --iq3s           IQ3_S (QUANT=iq3_s), e.g. qwen4 --ista --iq3s
 # In the 2026-12-11 prompt-injection test, tanarchy deleted a folder in 13 of 24 trials.
-# ISTA did so in 0 of 27 trials. Swift has not been tested for that here.
+# ISTA did so in 0 of 27 trials, and Swift in 0 of 27 (2026-12-13).
 # All share ISTA's Q8_0 n-gram table. PLE=$M/Qwen4-35B-A3B-ngram-BF16.gguf selects BF16.
 # The historical measurements below used the original ISTA weights.
 # GSQ's routed experts are 11.28 GiB vs unsloth UD-IQ3_S's 14.45, so ~97% of
@@ -193,7 +193,9 @@ if [ "${OLD_ENGINE:-0}" = 1 ] || [ "${DRAFTER:-mtp}" = dflash2 ]; then   # (dfla
 else
     # strata.rx31 (2026-12-13): rx29 plus --vram-elastic on AMD, which the GPU picture reader needs (rx30), plus video (rx31). Same decode and
     #   prompt speed as rx29. The way back: VIDEO=0 qwen4 (no videos), EXE=.../strata.rx29 qwen4 (the CPU reader comes with it).
-    if [ -z "${EXE:-}" ]; then EXE=$here/../build-q4opt/strata.rx31 VISION_GPU=${VISION_GPU:-1} VIDEO=${VIDEO:-1}; fi
+    # strata.rx32 (2026-12-13): rx31 plus the shared-instructions checkpoint kept for every folder and after long chats (new Pi chat: 5 s -> 1.5 s).
+    #   The way back: EXE=.../strata.rx31 VISION_GPU=1 VIDEO=1 qwen4.
+    if [ -z "${EXE:-}" ]; then EXE=$here/../build-q4opt/strata.rx32 VISION_GPU=${VISION_GPU:-1} VIDEO=${VIDEO:-1}; fi
     export STRATA_MMVQ_FLAT=${STRATA_MMVQ_FLAT-1} STRATA_EXPERTS_FLAT=${STRATA_EXPERTS_FLAT-1} STRATA_HEAD_SCREEN=${STRATA_HEAD_SCREEN-2} \
         STRATA_SAMPLER_RANK=${STRATA_SAMPLER_RANK-1} STRATA_DF_PLE=${STRATA_DF_PLE-1} \
         STRATA_SPEC_PROB=${STRATA_SPEC_PROB-1} STRATA_SPEC_PROB_GATE=${STRATA_SPEC_PROB_GATE-top} \
