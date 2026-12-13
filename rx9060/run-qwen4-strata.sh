@@ -98,7 +98,8 @@
 # Pictures are on, up to 2048 image tokens each. VISION_GPU=1 (default, 2026-12-13): 500 new picture tokens or more (about a 720p
 # picture) go to the GPU reader, which borrows ~2 GiB of the expert cache for the encode and gives it back before the prompt is read;
 # smaller ones stay on the CPU reader. A 1080p turn 17.3 -> 4.4 s (NOTES.md "The picture reader borrows the cache"). VISION_GPU=0:
-# the CPU reader for everything, as before. VISION_GPU_MIN=N: another limit. VISION=0 starts text only. DRAFT_VOCAB=FILE: another draft-head subset. Extra args pass to the engine.
+# the CPU reader for everything, as before. VISION_GPU_MIN=N: another limit. Videos are on too (VIDEO=0: off): a video_url part or the web page's
+# attach button, 2 frames a second, at most 12,288 tokens a video (NOTES.md "Video input"). VISION=0 starts text only. DRAFT_VOCAB=FILE: another draft-head subset. Extra args pass to the engine.
 # `qwen4` (~/.local/bin/qwen4) links here. The unsloth quants (UD=1) were removed 2026-12-06; their mmproj-BF16.gguf in
 # the model folder stays. Their IQ4_NL n-gram table gave way to ISTA's Q8_0 one 2026-12-11 (NOTES.md "ISTA's BF16 n-gram table").
 # NOSWAP=1 (default since 2026-12-09, user: "make sure linux NEVER swaps qwen4's process"): the launcher runs itself
@@ -186,9 +187,9 @@ export STRATA_REQUEST_LINES=${STRATA_REQUEST_LINES-1} PORT=${PORT:-8080} FOREGRO
 if [ "${OLD_ENGINE:-0}" = 1 ] || [ "${DRAFTER:-mtp}" = dflash2 ]; then   # (dflash2: not tried on rx29 yet)
     EXE=${EXE:-$here/../build-q4opt/strata.rx18}
 else
-    # strata.rx30 (2026-12-13, branch rx9060-elastic in ../strata-rx9060-elastic): rx29 plus --vram-elastic on AMD, which the GPU picture reader
-    #   needs. Same decode and prompt speed as rx29. The way back: EXE=.../strata.rx29 qwen4 (the CPU reader comes with it).
-    if [ -z "${EXE:-}" ]; then EXE=$here/../build-q4opt/strata.rx30 VISION_GPU=${VISION_GPU:-1}; fi
+    # strata.rx31 (2026-12-13): rx29 plus --vram-elastic on AMD, which the GPU picture reader needs (rx30), plus video (rx31). Same decode and
+    #   prompt speed as rx29. The way back: VIDEO=0 qwen4 (no videos), EXE=.../strata.rx29 qwen4 (the CPU reader comes with it).
+    if [ -z "${EXE:-}" ]; then EXE=$here/../build-q4opt/strata.rx31 VISION_GPU=${VISION_GPU:-1} VIDEO=${VIDEO:-1}; fi
     export STRATA_MMVQ_FLAT=${STRATA_MMVQ_FLAT-1} STRATA_EXPERTS_FLAT=${STRATA_EXPERTS_FLAT-1} STRATA_HEAD_SCREEN=${STRATA_HEAD_SCREEN-2} \
         STRATA_SAMPLER_RANK=${STRATA_SAMPLER_RANK-1} STRATA_DF_PLE=${STRATA_DF_PLE-1} \
         STRATA_SPEC_PROB=${STRATA_SPEC_PROB-1} STRATA_SPEC_PROB_GATE=${STRATA_SPEC_PROB_GATE-top} \
@@ -306,8 +307,14 @@ else
     DRAFT_ARGS="--mtp $MTP --mtp-window ${MTP_WINDOW:-8192} --spec ${SPEC:-3} --spec-min-p ${SPEC_MIN_P:-0.25} --mtp-q4 all"
 fi
 ELASTIC=
+if [ "${VIDEO:-0}" = 1 ] && [ "$VISION" = 1 ]; then   # the readers and the control copy that know frame pairs
+    readers=$here/../build-q4opt/vision-video
+    export VIDEO VISION_CPU_EXE=${VISION_CPU_EXE:-$readers/strata-vision} CTRL=${CTRL:-$HOME/.local/share/strata-rx9060/control-0.1.75.0-video}
+else
+    readers=$here/../build-q4opt/vision; export VIDEO=0
+fi
 if [ "${VISION_GPU:-0}" = 1 ] && [ "$VISION" = 1 ]; then   # the control copy whose server gives the VRAM back before the prompt, and the reader without its warm-up picture
-    export VISION_GPU VISION_GPU_MIN=${VISION_GPU_MIN:-500} VISION_GPU_EXE=${VISION_GPU_EXE:-$here/../build-q4opt/vision/strata-vision-hip} \
+    export VISION_GPU VISION_GPU_MIN=${VISION_GPU_MIN:-500} VISION_GPU_EXE=${VISION_GPU_EXE:-$readers/strata-vision-hip} \
         STRATA_VIT_WARMUP=${STRATA_VIT_WARMUP-0} CTRL=${CTRL:-$HOME/.local/share/strata-rx9060/control-0.1.75.0-elastic}
     ELASTIC=--vram-elastic
 else

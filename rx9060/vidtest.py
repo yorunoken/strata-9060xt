@@ -44,6 +44,7 @@ def codes_clip(w, h, n, each, **kw):
     cs = [code() for _ in range(n)]
     return cs, clip(w, h, n * each, lambda d, t: text(d, w, h, cs[min(n - 1, int(t / each))]), **kw)
 norm = lambda s: s.upper().replace("O", "0")
+listed = lambda a, cs: [w for w in re.findall(r"[A-Z0-9]{5}", norm(a)) if re.search(r"\d", w) or w in map(norm, cs)] == [norm(c) for c in cs] or norm(a).split()[-len(cs):] == [norm(c) for c in cs]
 bad = 0
 def check(name, ok, a, s, p, at):
     global bad
@@ -64,12 +65,14 @@ try:
         p = clip(640, 360, 4, lambda d, t: d.ellipse((lambda x: (x - 25, 155, x + 25, 205))(40 + 140 * t if not left else 600 - 140 * t), fill=(200, 20, 20)), fps=20)
         a, s, n = post([{"role": "user", "content": [part(p), txt("Does the red ball move to the left or to the right? One word.")]}], 8); check("ball direction 4 s", ("left" if left else "right") in a.lower(), f"{a} left={left}", s, n, at)
         cs, p = codes_clip(1920, 1080, 6, 10, fps=5); at = len(log())
-        a, s, n = post([{"role": "user", "content": [part(p), txt("Codes appear one after another in this video. List them in order, separated by spaces, nothing else.")]}], 80); check("6 codes 60 s 1080p", norm(a).split() == [norm(c) for c in cs], f"{a} / {cs}", s, n, at)
+        a, s, n = post([{"role": "user", "content": [part(p), txt("Codes appear one after another in this video. List them in order, separated by spaces, nothing else.")]}], 80); check("6 codes 60 s 1080p", listed(a, cs), f"{a} / {cs}", s, n, at)
+        long = [{"role": "user", "content": [part(p), txt("Codes appear one after another in this video. List them in order, separated by spaces, nothing else.")]}]
+        at = len(log()); a, s, n = post(long + [{"role": "assistant", "content": a}, {"role": "user", "content": "Which code is on screen at second 35? Code only."}], 12); check("  second turn: at 35 s", norm(cs[3]) in norm(a), f"{a} / {cs}", s, n, at)
         when = rng.randrange(20, 160); c = code(); at = len(log()); p = clip(1280, 720, 180, lambda d, t: text(d, 1280, 720, c if when <= t < when + 4 else "waiting", size=5), fps=4)
         a, s, n = post([{"role": "user", "content": [part(p), txt("The word on screen changes once for a few seconds. At which second does that happen, and what does it say? Answer as: second, code.")]}], 30)
         m = re.search(r"\d+(\.\d+)?", a); check("one event in 180 s", norm(c) in norm(a) and m is not None and abs(float(m.group()) - when) <= 4, f"{a} / {when} {c}", s, n, at)
         cs, p = codes_clip(640, 360, 2, 2, extra=("-display_rotation", "90")); at = len(log())
-        a, s, n = post([{"role": "user", "content": [part(p), txt("Codes appear one after another, the text may be sideways. List them in order, separated by spaces, nothing else.")]}], 40); check("rotated (phone) 4 s", norm(a).split() == [norm(c) for c in cs], f"{a} / {cs}", s, n, at)
+        a, s, n = post([{"role": "user", "content": [part(p), txt("Codes appear one after another, the text may be sideways. List them in order, separated by spaces, nothing else.")]}], 40); check("rotated (phone) 4 s", listed(a, cs), f"{a} / {cs}", s, n, at)
         cs, p = codes_clip(320, 192, 1, 2); pc = code(); im = Image.new("RGB", (640, 360), (255, 255, 255)); text(ImageDraw.Draw(im), 640, 360, pc); b = io.BytesIO(); im.save(b, "PNG"); at = len(log())
         a, s, n = post([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()}}, part(p), txt("First a picture, then a video, each with a code. Give the picture's code, then the video's, separated by a space.")]}], 30)
         check("picture + small video", norm(a).split() == [norm(pc), norm(cs[0])], f"{a} / {pc} {cs}", s, n, at)

@@ -56,12 +56,15 @@ cfg = {"exe": exe, "args": args, "cwd": ctrl, "tokenizer": f"{pack}/tokenizer",
        "arch": "qwen4exp_q4_lite", "log": f"{out}/engine.log", "port": int(port), "thinking": "on", "effort": "high",
        "backend": "hip", "gpu": 0}
 if vision == "1":
+    vis = os.environ.get("VISION_CPU_EXE") or vis
     cfg["vision"] = {"exe": vis, "mmproj": f"{m}/mmproj-BF16.gguf", "model": trunk, "gpu": False,
                      "max_tokens": 2048, "threads": 6}
     if os.environ.get("VISION_GPU") == "1":   # big pictures: the GPU reader, in VRAM the expert cache lends for the encode only (needs --vram-elastic)
         cfg["vision"].update(exe=os.environ.get("VISION_GPU_EXE") or vis + "-hip", cpu_exe=vis, gpu=True, elastic=True, elastic_release=True,
                              elastic_mib=int(args[args.index("--vram-reserve-mib") + 1]) + 1664,   # the engine counts from 0, and the start's reserve covers the desktop ROCm does not see
                              gpu_min_tokens=int(os.environ.get("VISION_GPU_MIN") or 500))
+    if os.environ.get("VIDEO") == "1":   # videos too: needs readers that say VIDEO_PAIR1 (build-q4opt/vision-video), an engine from revision 31 on, and ffmpeg
+        cfg["vision"]["video"] = True
     args.append("--vision")   # the server adds it anyway, with a warning each time it builds the engine's arguments
 if os.environ.get("DF2_CONFIG") == "1":   # run-qwen4-strata.sh DRAFTER=dflash2: the server's own route for a pack it does not pin (strata_control/drafting.py
     # custom_pack: it adds --draft dflash2 --draft-model --draft-fallback none --draft-tap; hand-set --spec / --draft-conf go in user_args, over its defaults)

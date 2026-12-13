@@ -379,6 +379,11 @@ class TestVideoTokenFloor(unittest.TestCase):
                 self.assertLessEqual(60 * (w // 32) * (h // 32), 12288)
                 self.assertGreater(60 * (w // 32) * (h // 32), 12288 * 0.8)
                 self.assertLessEqual(v.tokens_at_least(2048), 60 * (w // 32) * (h // 32))
+            # a file without a length in its header (a browser's recording): the last frame's time
+            raw = Path(td) / "live.webm"
+            subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(mp4), "-t", "6", "-c:v", "libvpx",
+                            "-live", "1", "-f", "webm", "pipe:1"], check=True, stdout=open(raw, "wb"))
+            self.assertAlmostEqual(video._probe_duration(raw), 6.0, delta=0.5)
         short = video.OpenedVideo(Path("x"), 8.0, (1280, 720), 2.0, 768, 12288)
         self.assertEqual(short.scale(), "")                # 8 pairs of 880 tokens fit
 

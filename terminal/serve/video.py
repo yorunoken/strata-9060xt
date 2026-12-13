@@ -99,19 +99,23 @@ def _materialize_video(source: str, tmpdir: Path, *, offline: bool = False) -> P
 
 
 def _probe_duration(path: Path) -> float | None:
+    """The video's length in seconds, None when ffprobe cannot tell.  A browser's recording (MediaRecorder) has none in its
+    header: then it is the last frame's time, read without decoding."""
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         return None
-    try:
-        out = subprocess.check_output(
-            [ffprobe, "-v", "error", "-protocol_whitelist", "file", "-show_entries", "format=duration",
-             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-            stderr=subprocess.DEVNULL, text=True, timeout=30,
-        ).strip()
-        val = float(out)
-        return val if val > 0 else None
-    except Exception:
-        return None
+    for what in (["-show_entries", "format=duration"], ["-select_streams", "v:0", "-show_entries", "packet=pts_time"]):
+        try:
+            out = subprocess.check_output(
+                [ffprobe, "-v", "error", "-protocol_whitelist", "file", *what, "-of", "csv=p=0", str(path)],
+                stderr=subprocess.DEVNULL, text=True, timeout=30,
+            )
+            val = max(float(t) for t in re.findall(r"^[\d.]+", out, re.M))
+            if val > 0:
+                return val
+        except Exception:  # noqa: BLE001 - no length in this place
+            continue
+    return None
 
 
 def _probe_size(path: Path) -> tuple[int, int] | None:
