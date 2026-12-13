@@ -22,10 +22,12 @@ from pathlib import Path
 
 
 DEFAULT_VIDEO_FPS = float(os.environ.get("STRATA_VIDEO_FPS", "2.0"))
-# the model's own limits (Qwen3VLVideoProcessor, video_preprocessor_config.json): 2 frames a second up to 768 frames, and one
-# pixel budget for the whole video (longest_edge 25165824 = 12288 tokens), so a longer video gets smaller frames, not fewer
+# 2 frames a second up to 768 frames, as the model's processor (Qwen3VLVideoProcessor), and one token budget for the whole video, so a
+# longer one gets smaller frames, not fewer.  The processor's default budget is 12288 tokens, and the model card raises it for long videos
+# (up to 229376): at 12288 a minute of 1080p leaves letters under 24 pixels unreadable, at 24576 18 pixels can be read (rx9060/vidres.py).
+# Videos over a minute get more, up to twice the budget from two minutes on.
 DEFAULT_VIDEO_MAX_FRAMES = int(os.environ.get("STRATA_VIDEO_MAX_FRAMES", "768"))
-DEFAULT_VIDEO_MAX_TOKENS = int(os.environ.get("STRATA_VIDEO_MAX_TOKENS", "12288"))
+DEFAULT_VIDEO_MAX_TOKENS = int(os.environ.get("STRATA_VIDEO_MAX_TOKENS", "24576"))
 VIDEO_URL_MAX = int(os.environ.get("STRATA_VIDEO_MAX_MB", "256")) << 20
 
 
@@ -219,7 +221,8 @@ def opened_video(source: str, *, fps: float | None = None, max_frames: int | Non
                 eff_fps = max(0.05, cap_frames / duration)
             elif est < 2.0:
                 eff_fps = max(target_fps, 2.0 / max(duration, 0.1))
-        yield OpenedVideo(video_path, duration, _probe_size(video_path), eff_fps, cap_frames, DEFAULT_VIDEO_MAX_TOKENS)
+        budget = int(DEFAULT_VIDEO_MAX_TOKENS * min(2.0, max(1.0, (duration or 0) / 60)))
+        yield OpenedVideo(video_path, duration, _probe_size(video_path), eff_fps, cap_frames, budget)
 
 
 def sample_opened(v: OpenedVideo) -> list[VideoPair]:

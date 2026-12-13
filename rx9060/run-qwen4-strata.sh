@@ -101,7 +101,7 @@
 # picture) go to the GPU reader, which borrows ~2 GiB of the expert cache for the encode and gives it back before the prompt is read;
 # smaller ones stay on the CPU reader. A 1080p turn 17.3 -> 4.4 s (NOTES.md "The picture reader borrows the cache"). VISION_GPU=0:
 # the CPU reader for everything, as before. VISION_GPU_MIN=N: another limit. Videos are on too (VIDEO=0: off): a video_url part or the web page's
-# attach button, 2 frames a second, at most 12,288 tokens a video (NOTES.md "Video input"). VISION=0 starts text only. DRAFT_VOCAB=FILE: another draft-head subset. Extra args pass to the engine.
+# attach button, 2 frames a second, at most 24,576 tokens a video, twice that from 2 minutes on (STRATA_VIDEO_MAX_TOKENS; NOTES.md "Video input"). VISION=0 starts text only. DRAFT_VOCAB=FILE: another draft-head subset. Extra args pass to the engine.
 # `qwen4` (~/.local/bin/qwen4) links here. The unsloth quants (UD=1) were removed 2026-12-06; their mmproj-BF16.gguf in
 # the model folder stays. Their IQ4_NL n-gram table gave way to ISTA's Q8_0 one 2026-12-11 (NOTES.md "ISTA's BF16 n-gram table").
 # NOSWAP=1 (default since 2026-12-09, user: "make sure linux NEVER swaps qwen4's process"): the launcher runs itself

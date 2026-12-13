@@ -1221,8 +1221,10 @@ Send a `video_url` part (OpenAI), an `input_video` or `video` part, or an Anthro
 ```
 
 The server samples 2 frames a second with ffmpeg, at most 768 frames a video, as the model's own processor does. One video
-takes at most 12,288 tokens: a longer video keeps its rate and gets smaller frames (60 s of 1080p: 60 pairs of up to 204
-tokens). Each pair of frames becomes one group of tokens, dated by its frames' own time (`<5.2 seconds>`), as Qwen3-VL does.
+takes at most 24,576 tokens, up to twice that from two minutes on: a longer video keeps its rate and gets smaller frames (60 s
+of 1080p: 60 pairs of up to 409 tokens). The processor's own budget is 12,288; small text in a screen recording is not
+readable there. Each pair of frames becomes one group of tokens, dated by its frames' own time (`<5.2 seconds>`), as Qwen3-VL
+does.
 
 | Measured (Windows, RTX 4070 SUPER + RTX 3070 Ti, CUDA reader) | Tokens | Time |
 | --- | --- | --- |

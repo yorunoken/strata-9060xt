@@ -363,7 +363,7 @@ class TestVideoTokenFloor(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
     def test_a_long_video_keeps_its_rate_and_gets_smaller_frames(self):
-        # the model's processor: 2 frames a second, and 12288 tokens for the whole video
+        # 2 frames a second, and one budget of tokens for the whole video: twice as many from two minutes on
         import io
         from PIL import Image
         with tempfile.TemporaryDirectory(prefix="strata-test-vid-") as td:
@@ -376,9 +376,11 @@ class TestVideoTokenFloor(unittest.TestCase):
                 self.assertEqual(len(pairs), 60)
                 w, h = Image.open(io.BytesIO(pairs[0].frame0)).size
                 self.assertEqual((w % 32, h % 32), (0, 0))
-                self.assertLessEqual(60 * (w // 32) * (h // 32), 12288)
-                self.assertGreater(60 * (w // 32) * (h // 32), 12288 * 0.8)
+                self.assertLessEqual(60 * (w // 32) * (h // 32), video.DEFAULT_VIDEO_MAX_TOKENS)
+                self.assertGreater(60 * (w // 32) * (h // 32), video.DEFAULT_VIDEO_MAX_TOKENS * 0.8)
                 self.assertLessEqual(v.tokens_at_least(2048), 60 * (w // 32) * (h // 32))
+            with mock.patch.object(video, "_probe_duration", return_value=180.0), video.opened_video(str(mp4)) as v:
+                self.assertEqual(v.max_tokens, 2 * video.DEFAULT_VIDEO_MAX_TOKENS)
             # a file without a length in its header (a browser's recording): the last frame's time
             raw = Path(td) / "live.webm"
             subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(mp4), "-t", "6", "-c:v", "libvpx",
