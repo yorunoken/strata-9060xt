@@ -100,7 +100,9 @@ int own_reader_run(const OwnReaderOptions& o) {
         return cpu->encode(prep, threads, rows, nx, ny, e);
     };
 #ifdef STRATA_VIT_GPU
-    if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
+    // STRATA_VIT_WARMUP=0: no warm-up, for a reader that starts for one turn's pictures and stops (the first picture loads the kernels itself)
+    const char* warm = std::getenv("STRATA_VIT_WARMUP");
+    if (gpu && !(warm && std::string(warm) == "0")) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
         const auto w0 = clock::now();
         ImageU8 gray;
         gray.w = gray.h = 2048;
