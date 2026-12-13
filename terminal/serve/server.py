@@ -5255,7 +5255,10 @@ class Service:
             print(f"[strata] images: the expert cache did not make room for the image encoder{note}; starting it anyway", flush=True)
 
     def _vision_grow(self) -> str:
-        if not self.vision_held or not hasattr(self.engine, "vram") or not self.loaded():
+        if not self.vision_held:
+            return ""
+        if not hasattr(self.engine, "vram") or not self.loaded():
+            self.vision_held = False         # an engine that died or unloaded starts again with its whole cache
             return ""
         try:
             out = self.engine.vram(self._engine_reserve())

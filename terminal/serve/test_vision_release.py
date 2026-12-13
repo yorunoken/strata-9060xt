@@ -141,6 +141,17 @@ class VisionRelease(unittest.TestCase):
         self.assertEqual(self.starts, ["gpu-reader"])
         self.assertEqual(self.engine.calls, [2048])
 
+    def test_loan_ends_with_the_engine(self):
+        with mock.patch.object(self.engine, "vram", side_effect=ValueError("grow refused")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.svc.vision_held = True
+            self.assertEqual(self.svc._vision_idle_down(), "down")
+            self.assertTrue(self.svc.vision_held)      # a live engine is asked again
+            self.engine.loaded = False
+            self.svc._vision_idle_down()
+        self.assertFalse(self.svc.vision_held)
+        self.assertEqual(self.svc._vision_idle_down(), "nothing")
+
     def test_idle_retries_failed_grow(self):
         resize = self.engine.vram
 
