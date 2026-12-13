@@ -2891,13 +2891,17 @@ high priority (28 of 28 slow) or low priority (41 of 70) (patch not kept).
 ### One tree again, 2026-12-13
 
 The ~140 loose files are committed (three commits, local), and the engine branches (rx9060-fast, rx9060-elastic, rx9060-video) are merged into rx9060-iq3s: the main folder now has the engine
-the launcher runs. The loose tree's own Qwen4 DFlash2 port gave way to upstream's; it stays in commit 5ac314101. Tag rx9060-before-tidy = the state before. Nothing is pushed.
+the launcher runs. The loose tree's own Qwen4 DFlash2 port gave way to upstream's; it stays in commit 5ac314101. Tag rx9060-before-tidy = the state before. Pushed the same day (user: "commit and push all the work. and then
+clean up the branches") to github.com/yorunoken/strata-9060xt, branch rx9060-iq3s. The repo's default branch rx9060xt is the slimmed source release of 2026-12-11 and is untouched: it lacks everything after it.
+Branches left here: main, rx9060-iq3s (all work), rx9060-release (= rx9060xt). Deleted, all contained in rx9060-iq3s: rx9060-flip fa5c7cf52, -video f70619914, -elastic a44bb96ab, -fast 0bfccf666,
+-upstream-7db50583 9547d5029, fused-downs 209be8e61, -fast-prefill f0671bedc and -fast-experts 081a239b6 (the last two as equal patches). rx9060-publication 827f07ea9 = tag archive/rx9060-publication.
+Their folders are still there, without a branch.
 tools/check on the merged tree, 2026-12-13: docs, snapshot and py-tests (6,202) pass; py-serve 2,861 pass, 1 fails; py-tools 2,737 pass, 3 fail. All four fail the same on untouched v0.2.29 here (test_telemetry_adl
 test_reader_choice, three in test_setup_amd: they expect a machine without this card or ROCm). Not run: cmake-cpu, the app's host-* steps (no node_modules).
 
 ### What next (ideas, 2026-12-13 morning; user: "do all of those things you recommend but prioritize video")
 
-1. One tree: done, see above. Open: the push (needs the user's yes) and the publish items (QUALITY.md link, /home paths in scripts and json).
+1. One tree: done, see above. Pushed. Open: the publish items (QUALITY.md link, /home paths in scripts and json) and bringing the public default branch rx9060xt up to date.
 2. Jumping back: done, see above. Switching thinking on or off in a chat changes the start of the prompt and reads all of it again (94 s at 320k): the template, not a bug.
 3. The tool-result flip: done, GPU_MAX_HW_QUEUES=3, see above.
 4. Native video: done, see above.
