@@ -4,7 +4,7 @@
 # ../../strata-v0229), PORT, STATE, VISION as the launcher. Used through launch-check.sh with LAUNCHER=this file.
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 M=$HOME/Documents/Strata/models/qwen4-35b-a3b
-export TRUNK=${TRUNK:-$M/trunk40-GSQABL-IQ3_XXS.gguf} PACK=${PACK:-$HOME/Documents/Strata/packs/qwen4-35b-a3b-gsqabl-iq3_xxs}
+export TRUNK=${TRUNK:-$M/trunk40-GSQ-IQ3_XXS.gguf} PACK=${PACK:-$HOME/Documents/Strata/packs/qwen4-35b-a3b-gsq-iq3_xxs}
 MTP=${MTP:-$M/mtp-rt-gsq-native-20261207}
 gpu=$(for c in /sys/class/drm/card[0-9]*/device; do echo "$(cat "$c/mem_info_vram_total" 2>/dev/null || echo 0) $c"; done | sort -n | tail -1 | cut -d" " -f2)
 RESERVE=${RESERVE:-$(( ${HEADROOM:-800} + $(cat "$gpu/mem_info_vram_used") / 1048576 ))}

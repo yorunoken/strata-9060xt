@@ -6,7 +6,8 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/runs/$1; suites=$2
-export PORT=${PORT:-8098} STATE=$out FOREGROUND=
+# RAM only unless the benchmark supplies its own --chat-cache-dir.
+export PORT=${PORT:-8098} STATE=$out FOREGROUND= CHAT_CACHE_DIR=
 [ -e "$out/server.log" ] && { echo "run dir $out already has a server.log: pick a new name"; exit 1; }
 mkdir -p "$out"
 started_ns=$(date +%s%N)
