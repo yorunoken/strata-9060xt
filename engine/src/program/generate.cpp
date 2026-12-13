@@ -18187,6 +18187,7 @@ int main(int argc, char** argv) {
         // most-routed missing expert of the same layer); the adaptive tier carries on from there.
         std::vector<std::pair<int32_t, int32_t>> vram_evicted;   // (residency index, slot) the shrinks took
         const int64_t chunk_full = o.prefill_chunk;              // the loan's chunk with the whole cache
+        std::vector<int64_t> vram_full_free;                     // a card's free bytes when its whole cache was last mapped (-1: never shrunk)
         bool vram_fatal = false;   // never launch another window with stale device addresses
         auto relend = [&](std::string& e) {   // the prompt path's loan: one chunk that fits every card, each part ending at its own slots left.
             if (const cudaError_t r = res_upload(); r != cudaSuccess) {
@@ -18318,7 +18319,14 @@ int main(int argc, char** argv) {
                 size_t fb = 0, tb = 0;
                 if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { e = "VRAM: cannot read free memory"; break; }
                 const int64_t mapped = cd.c->mapped_bytes();
-                if ((int64_t) fb < want_free) {
+                // The start's reserve is judged before the last buffers are allocated, so a whole cache can leave a little
+                // less than it free.  Back at that reserve, the cache may take again what it had (a desktop moves ~14 MiB).
+                vram_full_free.resize(cards.size(), -1);
+                int64_t& full_free = vram_full_free[(size_t) ci];
+                if (mapped >= cd.c->full_bytes() && (int64_t) fb < want_free) full_free = (int64_t) fb;
+                const int64_t grow_free = full_free >= 0 && reserve == o.vram_reserve_mib
+                    ? std::min<int64_t>(want_free, full_free - (64ll << 20)) : want_free;
+                if ((int64_t) fb < want_free && !(mapped < cd.c->full_bytes() && (int64_t) fb > grow_free)) {
 #if defined(STRATA_USE_HIP)
                     // A new tail can have smaller slots. Keep enough whole slots AFTER the protected prefix
                     // for a 256-token loan with the full KV stage, even when STRATA_KV_STAGE_FIT is on.
@@ -18346,7 +18354,7 @@ int main(int argc, char** argv) {
                     if (!shrunk) break;
                 } else if (mapped < cd.c->full_bytes() || !vram_evicted.empty()) {
                     std::string gerr;
-                    if (!cd.c->grow(mapped + ((int64_t) fb - want_free), gerr)) note = " (" + gerr + ")";
+                    if (!cd.c->grow(mapped + ((int64_t) fb - grow_free), gerr)) note = " (" + gerr + ")";
                     const int64_t live = cd.c->slots();
                     std::vector<std::pair<int32_t, int32_t>> keep_out;
                     for (const auto& [i, slot] : vram_evicted) {
@@ -18406,6 +18414,22 @@ int main(int argc, char** argv) {
                     vram_evicted.swap(keep_out);
                     if (!e.empty()) break;
                 }
+            }
+            static const bool slot_check = std::getenv("STRATA_REFILL_CHECK") != nullptr;   // reads every resident expert back (slow)
+            for (size_t i = 0, good = 0; slot_check && e.empty() && i < host_res.size(); ++i) {
+                if (host_res[i] >= 0) {
+                    const int64_t layer = (int64_t) i / g.n_expert;
+                    strata::core::ExpertCache* c = nullptr;
+                    for (const VCard& cd : cards) if (layer >= cd.lo && layer < cd.hi) c = cd.c;
+                    const uint8_t* b = srcp->blob_stable(layer, (int64_t) i % g.n_expert);
+                    if (c == nullptr || host_res[i] >= c->slots() || b == nullptr ||
+                        !c->verify_slot(host_res[i], b, e, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                        e = "VRAM: slot check failed at layer " + std::to_string(layer) + ": " + e;
+                        break;
+                    }
+                    ++good;
+                }
+                if (i + 1 == host_res.size()) std::fprintf(stderr, "strata serve: VRAM check: %zu resident experts hold their bytes\n", good);
             }
             relend(e);   // also publish a partial shrink when the driver refused a later segment
             if (!e.empty()) return false;

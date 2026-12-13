@@ -83,8 +83,8 @@ int main() {
             if (c.full_slots() != kSlots || c.full_bytes() != kSlots * kBlob) return fail("full sizes");
             const int64_t after = free_vram();
             const int64_t freed = after - before;
-            if (before < 0 || after < 0 || freed < (56ll << 20) || freed > (72ll << 20)) {
-                std::fprintf(stderr, "cycle %d: freed %lld bytes, expected 64 MiB +/- 8 MiB\n", cycle, (long long) freed);
+            if (before < 0 || after < 0 || freed < (32ll << 20) || freed > (96ll << 20)) {
+                std::fprintf(stderr, "cycle %d: freed %lld bytes, expected 64 MiB (+/- 32: a desktop on the card moves it by ~14)\n", cycle, (long long) freed);
                 return fail("VRAM not given back");
             }
             if (c.device_slot(0) != first || !check(c, 32, kBlob)) return fail("slots kept after the shrink");
