@@ -1,0 +1,100 @@
+name: Radeon Windows installers
+
+on:
+  push:
+    branches: [rx9060xt]
+    tags: ['rx9060.*']
+    paths:
+      - '.github/workflows/radeon-windows.yml'
+      - 'rx9060/windows/**'
+      - 'rx9060/expert-profile-trace.bin'
+      - 'engine/**'
+      - 'terminal/**'
+      - 'tools/packaging/**'
+      - 'app/desktop/scripts/stage-control.py'
+      - 'app/desktop/src-tauri/icons/icon.ico'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - card: RX7800XT
+            arch: gfx1101
+          - card: RX9060XT
+            arch: gfx1200
+    env:
+      STRATA_HIP_ARCHS: ${{ matrix.arch }}
+      STRATA_CMAKE_EXTRA: -DSTRATA_GEOMETRY=q4_lite
+      STRATA_NO_SPLIT: '1'
+      STRATA_NO_VISION: '1'
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build this checkout's Qwen4 engine and AMD runtime
+        shell: cmd
+        run: |
+          python -m venv .rocm-win || exit /b 1
+          call terminal\tools\hip\build_windows.bat || exit /b 1
+      - name: Bundle Python, model preparation tools and chat
+        run: |
+          Remove-Item dist/strata-windows-x64-hip.zip
+          python app/desktop/scripts/stage-control.py --out "$env:GITHUB_WORKSPACE\dist\control"
+      - name: Create per-user installer
+        run: |
+          $setup = "$env:RUNNER_TEMP\inno.exe"
+          curl.exe -fsSL --retry 3 https://github.com/jrsoftware/issrc/releases/download/is-6_5_4/innosetup-6.5.4.exe -o $setup
+          if ((Get-FileHash $setup).Hash -ne 'fa73bf47a4da250d185d07561c2bfda387e5e20db77e4570004cf6a133cc10b1') { throw 'Inno Setup checksum mismatch' }
+          $install = Start-Process $setup -ArgumentList '/CURRENTUSER /VERYSILENT /NORESTART /SUPPRESSMSGBOXES /DIR=C:\Inno' -Wait -PassThru
+          if ($install.ExitCode) { throw 'Inno Setup could not install' }
+          & C:\Inno\ISCC.exe /Qp /DCard=${{ matrix.card }} /DRevision=$($env:GITHUB_SHA.Substring(0, 10)) rx9060\windows\setup.iss
+      - name: Install and check the packaged engine without a GPU or model
+        run: |
+          $exe = Get-Item dist/Strata-${{ matrix.card }}-windows-x64-setup.exe
+          if ($exe.Length -ge 2GB) { throw 'Installer exceeds GitHub release size limit' }
+          $install = Start-Process $exe.FullName -ArgumentList '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES /DIR="C:\Strata Test"' -Wait -PassThru
+          if ($install.ExitCode) { throw 'Silent install failed' }
+          Set-Location 'C:\Strata Test'
+          if ((& .\engine\strata.exe --geometry) -ne 'q4_lite') { throw 'Wrong engine geometry' }
+          if ((Get-Content .\engine\BUILD.json -Raw | ConvertFrom-Json).archs -join ';' -ne $env:STRATA_HIP_ARCHS) { throw 'Wrong GPU target' }
+          & .\control\python\python.exe -I -B -X utf8 "$env:GITHUB_WORKSPACE\rx9060\windows\smoke.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Strata-${{ matrix.card }}-windows-x64
+          path: dist/Strata-*-windows-x64-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rx9060.')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: Strata-*-windows-x64
+          merge-multiple: true
+      - name: Publish both installers and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum Strata-*-setup.exe > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Strata Radeon $GITHUB_REF_NAME" \
+            --notes "Experimental Windows x64 text chat. Pick the installer for your 16 GB card. First run downloads 56.5 GB of model files. Allow 80 GB of free SSD space. Installers are unsigned." \
+            Strata-RX7800XT-windows-x64-setup.exe Strata-RX9060XT-windows-x64-setup.exe SHA256SUMS.txt
