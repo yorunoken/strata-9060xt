@@ -147,7 +147,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"What is 6 times 7?"}],"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
 
-An earlier source build (rx9060.17) served both text and an image through this API on the tested machine. The speed runs used rx9060.16 with 512K context headroom and the earlier Unsloth PLE table.
+An earlier source build (rx9060.17) served both text and an image through this API on the tested machine. The [rx9060.39 speed tests](../README.md#rx-9060-xt-performance-on-linux) used Swift IQ3_XXS, the BF16 table and a 512K context limit.
 
 </details>
 

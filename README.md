@@ -32,7 +32,24 @@ The [Windows workflow](.github/workflows/radeon-windows.yml) builds both cards o
 
 ## RX 9060 XT performance on Linux
 
-In the rx9060.16 benchmarks, the fork averaged **116 tokens/s** writing replies with thinking off and **115 tokens/s** with thinking on, with its context limit set to **524,288 tokens (512K)**. Stock Strata v0.2.29 averaged **80** and **82 tokens/s** respectively with a 262,144-token (256K) limit. Both ran on the same RX 9060 XT and Ryzen 5 9600X with 32 GB RAM. The fork and stock used their respective launcher settings.
+With **Swift IQ3_XXS** weights and **ISTA BF16** n-gram table, the fork averaged **3,848 tokens/s** reading fresh 18.6K-token prompts and **126 tokens/s** writing follow-up replies with the default automatic expert cache.
+
+| Prompt length | Expert cache | Reading (tokens/s) | Writing (tokens/s) | Time to first follow-up token |
+| ---: | --- | ---: | ---: | ---: |
+| 18.6K | Automatic | 3,848 | 126 | 183 ms |
+| 18.6K | 7,068 fixed slots | 4,011 | 140 | 159 ms |
+| 107.5K | 7,068 fixed slots | 4,056 | 132 | 225 ms |
+
+Reading and writing speeds are averages. Wait times are medians for follow-ups that reused the prompt. The automatic cache results cover eight fresh prompts and 24 replies across four runs. Each fixed-cache row covers one fresh prompt and six replies. Replies were 128 tokens at 18.6K and 256 tokens at 107.5K.
+
+Measured December 16, 2026 on local build **rx9060.39** (engine 0.1.78) with high reasoning, temperature 0, INT8 KV and a 524,288-token (512K) limit. The test PC had a 16 GB RX 9060 XT, Ryzen 5 9600X, 32 GB RAM and a 2 TB Samsung 980 PRO running CachyOS with ROCm 7.14.1. Total VRAM use peaked at 14.75 GiB and available RAM stayed above 13.7 GiB.
+
+<details>
+<summary>Earlier comparison with stock Strata v0.2.29 (rx9060.16)</summary>
+
+Both engines used ISTA IQ3_XXS weights and the Unsloth IQ4_NL n-gram table on the same PC. The [stock comparison](rx9060/QUALITY.md) used different prompts and sampling settings from the Swift tests above. Its quality results apply only to these older builds and model files.
+
+The fork averaged **116 tokens/s** writing replies with thinking off and **115 tokens/s** with thinking on, with a 512K context limit. Stock Strata v0.2.29 averaged **80** and **82 tokens/s** respectively with a 256K limit. Each used its own launcher settings.
 
 ![Average reply speed in tokens per second. Thinking off: stock 80.3, fork 116.2. Thinking on: stock 81.6, fork 115.3.](rx9060/figures/reply-speed.png)
 
@@ -44,6 +61,6 @@ In the rx9060.16 benchmarks, the fork averaged **116 tokens/s** writing replies 
 
 ![Perplexity change against stock. The 95% intervals span −1.14% to +1.20% on reply text and −0.91% to +0.28% after a 16K prompt.](rx9060/figures/quality-against-stock.png)
 
-Both engines used the same ISTA IQ3_XXS model weights and the same Unsloth IQ4_NL n-gram table for these measurements. The current install guide uses ISTA’s BF16 n-gram table. Its performance and prediction quality have not been benchmarked here.
+</details>
 
 Based on Strata. Distributed under the [MIT license](LICENSE).
