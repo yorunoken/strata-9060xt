@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, EngineDied, EngineStuck, MockEngine, Service, StrataEngine, serve
+from serve.server import ByteTokenizer, EngineDied, EngineNonFinite, EngineStuck, MockEngine, Service, StrataEngine, serve
 
 
 class ResidentEngine(StrataEngine):
@@ -164,6 +164,46 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("data: [DONE]", stream)
         self.assertEqual(self.engine.starts, 2)
+
+    def test_qwen4_resumes_partial_reply_after_reload(self):
+        self.svc.family = "qwen4"
+        calls = []
+
+        def generate(ids, limit, sampling, cancel):
+            calls.append((list(ids), limit))
+            if len(calls) == 1:
+                yield from b"Hel"
+                raise EngineNonFinite()
+            yield from b"lo."
+            yield next(iter(self.svc.stop_ids))
+
+        self.engine.generate = generate
+        code, answer = self.request("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32, "reasoning_effort": "none"})
+        self.assertEqual(code, 200)
+        self.assertEqual(calls[1:], [(calls[0][0] + list(b"Hel"), 29)])
+        self.assertEqual(self.engine.closes, 1)
+        self.assertEqual(answer["choices"][0]["message"]["content"], "Hello.")
+        self.assertEqual(answer["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(answer["usage"]["completion_tokens"], 7)
+
+    def test_qwen4_repeated_nonfinite_ends_stream_with_error(self):
+        self.svc.family = "qwen4"
+
+        def generate(*args):
+            yield from b"abc"
+            raise EngineNonFinite()
+
+        self.engine.generate = generate
+        code, stream = self.request("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32,
+            "reasoning_effort": "none", "stream": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.engine.closes, 1)
+        self.assertIn("server_error", stream)
+        self.assertIn("non-finite logits after reloading Qwen4", stream)
+        self.assertNotIn('"length"', stream)
+        self.assertEqual(self.svc.metrics()["requests"][0]["finish"], "error")
 
     def test_busy_auth_and_foreign_origin_cannot_unload(self):
         self.engine.loaded = True

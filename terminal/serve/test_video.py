@@ -228,7 +228,7 @@ def _stub_service(tmpdir: Path, max_context: int = 4096):
     svc.last_image_at = 0.0
     svc._vision_up = lambda: None
     svc._drop_hy4_images = lambda x: None
-    svc._note_unreadable_tool_images = lambda messages, cancel=None, pending=None: {}
+    svc._note_unreadable_tool_images = lambda messages, cancel=None, retained=None, pending=None: {}
     svc.encode_prompt = lambda messages, tools, kwargs: svc.tok.encode(
         f"{server.VISION_START}{server.IMAGE_PAD}{server.VISION_END}"
         f"{server.VISION_START}{server.VIDEO_PAD}{server.VISION_END}hi",

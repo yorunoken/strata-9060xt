@@ -5282,15 +5282,24 @@ class Service:
         return bool(v is not None and getattr(v, "video", False)
                     and (getattr(v, "supports_video_pair", False) or not getattr(v, "ready_seen", True)))
 
-    def _refuse_videos_that_cannot_fit(self, ids: list[int], opened: list, encoded_ids) -> None:
-        """A ContextOverflow before any video is decoded or encoded, when the fewest tokens the videos can make
+    def _fit_videos(self, ids: list[int], opened: list, encoded_ids, max_new, image_count: int) -> None:
+        """Share the remaining context between video frames. Refuse before decoding when the fewest tokens
         (video.OpenedVideo.tokens_at_least: the frame size, the reader's --max-tokens, the pairs sampling gives at
-        least) leave no room to answer.  Pictures count one token each here: the full check after encoding stays."""
+        least) leave no room to answer. The full check after encoding stays."""
         ctx = self.engine.max_context if self.engine.max_context > 0 else getattr(self.engine, "known_ctx", 0)
         if ctx <= 0:
             return
         limit = getattr(self.vision, "max_tokens", 0) or 0
         marker = len(self.tok.encode("<0.0 seconds>", parse_special=False)) + 2      # the timestamp, start and end
+        from serve import video
+        if video.TARGET_720P:
+            # Keep space for other pictures, the reply and the timestamps of all clips in the chat.
+            reply = min(max_new, ctx // 4) if max_new and max_new > 0 else fit_floor(ctx)
+            room = ctx - CTX_SLACK - len(ids) - image_count * limit - reply
+            pairs = sum(v.pair_count() for v in opened)
+            per_pair = max(1, room // pairs - marker - 4)
+            for v in opened:
+                v.max_tokens = min(v.pair_budget() or per_pair, per_pair) * v.pair_count()
         # each video's <|vision_start|><|video_pad|><|vision_end|> in the prompt becomes its pairs
         at_least = len(ids) + sum(v.tokens_at_least(limit, marker) - 3 for v in opened)
         if ctx - CTX_SLACK - at_least < 1:
@@ -5832,6 +5841,13 @@ class Service:
             if callable(clear):
                 clear()
 
+    def _unload_locked(self) -> None:
+        self.engine.unload()
+        if self.vision is not None and hasattr(self.vision, "unload"):
+            self.vision.unload()
+        self.vision_held = False
+        self._clear_prompt_caches()
+
     def unload(self, idle_for: float | None = None) -> str:
         """Stop the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, or
         with idle_for: one ran more recently than that) or "unsupported"."""
@@ -5849,11 +5865,7 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
-            self.engine.unload()
-            if self.vision is not None and hasattr(self.vision, "unload"):
-                self.vision.unload()
-            self.vision_held = False
-            self._clear_prompt_caches()
+            self._unload_locked()
             print(f"[strata] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}; "
                   "the next request loads it again", flush=True)
             return "unloaded"
@@ -6514,7 +6526,7 @@ class Service:
                                 raise ClientGone()
                             opened.append(videos_open.enter_context(video_mod.opened_video(
                                 item["source"], fps=item.get("fps"), offline=self.offline)))
-                        self._refuse_videos_that_cannot_fit(ids, opened, encoded_ids)
+                        self._fit_videos(ids, opened, encoded_ids, max_new, len(images))
                         for v in opened:
                             if cancel is not None and cancel.is_set():
                                 raise ClientGone()
@@ -6822,7 +6834,7 @@ class Service:
         with self.status_lock:
             s = dict(self.status if st is None else st)
         el = now - s.get("started", now)
-        if s.get("first_token") is None:
+        if s.get("first_token") is None or s.get("phase") == "rereading the prompt":
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
             print(f"[strata] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
@@ -6983,7 +6995,7 @@ class Service:
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
-        nf_retried = False                              # #879: the request was sent again after non-finite logits
+        nf_retried = nf_reloaded = False
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
@@ -7276,13 +7288,39 @@ class Service:
                                 print("[strata] the engine's logits became non-finite before the first token (#879); it "
                                       "dropped its cached state: sending the request again once", flush=True)
                                 continue
+                            if not par and self.family == "qwen4" and isinstance(self.engine, StrataEngine):
+                                finish = "error"
+                                if getattr(self.engine, "closing", False):
+                                    raise EngineClosing("this instance is draining; retry against the next instance")
+                                if nf_reloaded:
+                                    raise EngineNonFinite(f"non-finite logits after reloading Qwen4 at {n} output tokens (#879)")
+                                nf_reloaded = True
+                                print(f"[strata] non-finite logits after {n} tokens (#879), reloading Qwen4 "
+                                      "and resuming once", flush=True)
+                                with self.status_lock:
+                                    st["phase"] = "reloading Qwen4"
+                                self._unload_locked()
+                                if cancel.is_set():
+                                    finish = "cancel"
+                                    break
+                                self.ensure_loaded()
+                                if cancel.is_set():
+                                    finish = "cancel"
+                                    break
+                                # The failed window emitted nothing. Keep the parser and resume after the
+                                # exact IDs already streamed, including partial UTF-8 and tool arguments.
+                                if seg:
+                                    prompt = prompt + seg
+                                else:
+                                    del segments[segments_before:]
+                                with self.status_lock:
+                                    st["phase"] = "rereading the prompt"
+                                finish = "length"
+                                continue
                             if n == 0:
                                 finish = "error"
-                                print("[strata] the engine's logits became non-finite again on the retry (#879): the "
-                                      "request ends with an error", flush=True)
-                                raise EngineNonFinite("the model's output became non-finite (NaN) twice in a row "
-                                                      "(#879); the engine has dropped its cached state - send the "
-                                                      "request again")
+                                print("[strata] non-finite logits twice in a row (#879), ending the request", flush=True)
+                                raise EngineNonFinite("the model's output became non-finite (NaN) twice in a row (#879)")
                             print(f"[strata] the engine's logits became non-finite after {n} tokens (#879): the reply "
                                   "ends here as \"length\"; the engine dropped its cached state, so the next request "
                                   "reads its prompt from the start", flush=True)

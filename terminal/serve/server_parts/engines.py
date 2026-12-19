@@ -79,8 +79,8 @@ class EngineSilent(EngineDied):
 class EngineNonFinite(ValueError):
     """#879: the engine's DONE (or a slot's BDONE) said `nonfinite`: a window's logits held a NaN or an infinity.  The
     engine wrote none of that window's tokens and drops every cached state that may carry the poison, so its next
-    request reads the prompt from token 0.  Service.run sends a request that had produced nothing yet once more, and
-    ends one that had started (as "length").  A ValueError, so a stream that has started reports it as an error event."""
+    request reads the prompt from token 0. Single-engine Qwen4 can reload once and resume a partial reply.
+    A ValueError, so a stream that has started reports it as an error event."""
 
 
 class SessionRefused(ValueError):

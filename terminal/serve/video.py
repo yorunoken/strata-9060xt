@@ -27,7 +27,8 @@ DEFAULT_VIDEO_FPS = float(os.environ.get("STRATA_VIDEO_FPS", "2.0"))
 # (up to 229376): at 12288 a minute of 1080p leaves letters under 24 pixels unreadable, at 24576 18 pixels can be read (rx9060/vidres.py).
 # Videos over a minute get more, up to twice the budget from two minutes on.
 DEFAULT_VIDEO_MAX_FRAMES = int(os.environ.get("STRATA_VIDEO_MAX_FRAMES", "768"))
-DEFAULT_VIDEO_MAX_TOKENS = int(os.environ.get("STRATA_VIDEO_MAX_TOKENS", "24576"))
+TARGET_720P = os.environ.get("STRATA_VIDEO_720P") == "1"
+DEFAULT_VIDEO_MAX_TOKENS = int(os.environ.get("STRATA_VIDEO_MAX_TOKENS", "0" if TARGET_720P else "24576"))
 VIDEO_URL_MAX = int(os.environ.get("STRATA_VIDEO_MAX_MB", "256")) << 20
 
 
@@ -165,20 +166,44 @@ class OpenedVideo:
     cap_frames: int
     max_tokens: int = 0                                 # the whole video's token budget (0: none)
 
+    def pair_count(self) -> int:
+        frames = min(self.cap_frames, max(2, math.ceil(self.duration * self.eff_fps))) if self.duration else self.cap_frames
+        return (frames + 1) // 2
+
     def pair_budget(self) -> int:
         """The most tokens one pair may take (0: no limit of the video's own)."""
         if not self.max_tokens:
             return 0
-        frames = min(self.cap_frames, max(2, math.ceil(self.duration * self.eff_fps))) if self.duration else self.cap_frames
-        return max(1, self.max_tokens // ((frames + 1) // 2))
+        return max(1, self.max_tokens // self.pair_count())
+
+    def target_size(self) -> tuple[int, int]:
+        w, h = self.size
+        factor = min(1, 1280 / max(w, h), 720 / min(w, h))
+        budget = self.pair_budget()
+        if budget:
+            factor = min(factor, math.sqrt(budget * 32 * 32 / (w * h)))
+        width, height = max(1, round(w * factor)), max(1, round(h * factor))
+        # The reader rounds to 32 pixels. Round down ourselves only if rounding up would overflow.
+        if budget and ((width + 16) // 32) * ((height + 16) // 32) > budget:
+            return max(32, width // 32 * 32), max(32, height // 32 * 32)
+        return width, height
 
     def scale(self) -> str:
         """The ffmpeg filter that brings a frame under pair_budget ("" when it is already), by the reader's own smart_resize rule.
         In iw / ih: ffmpeg turns a phone's rotated video upright first, and ffprobe's width and height are the stored ones."""
         budget = self.pair_budget()
-        if not budget or not self.size:
+        if not self.size:
             return ""
         w, h = self.size
+        if TARGET_720P:
+            width, height = self.target_size()
+            if (width, height) == self.size:
+                return ""
+            # ffmpeg has already rotated phone recordings.
+            long, short = max(width, height), min(width, height)
+            return f",scale=w='if(gte(iw,ih),{long},{short})':h='if(gte(iw,ih),{short},{long})':flags=bicubic"
+        if not budget:
+            return ""
         if max(32, round(w / 32) * 32) * max(32, round(h / 32) * 32) <= budget * 32 * 32:
             return ""
         beta = math.sqrt(w * h / (budget * 32 * 32))
@@ -196,7 +221,8 @@ class OpenedVideo:
         """The fewest prompt tokens this video becomes: its pairs, each with its image tokens and marker_tokens
         (the timestamp and the start / end markers)."""
         limit = min([n for n in (max_tokens, self.pair_budget()) if n > 0], default=0)
-        per_pair = pair_tokens_at_least(*self.size, limit) if self.size else 1
+        size = self.target_size() if TARGET_720P and self.size else self.size
+        per_pair = pair_tokens_at_least(*size, limit) if size else 1
         return self.pairs_at_least() * (per_pair + marker_tokens)
 
 

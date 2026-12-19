@@ -11,7 +11,7 @@ assert.ok(start>=0&&end>start&&gen>=0&&genEnd>gen);
 function harness(){
  const sent=[];
  let term="stop",done=true;
- const ctxt={messages:[],busy:null,health:{family:"qwen4",model:"test-ultra"},settings:{temperature:0,thinking:"high",mcp:false},
+ const ctxt={messages:[],busy:null,health:{family:"qwen4",model:"test-ultra"},settings:{system:"",temperature:0,thinking:"high",mcp:false},
   mcpInfo:{tools:0},thinkingForFamily:v=>v,renderChat(){},$:()=>({lastElementChild:{}}),AbortController,TextEncoder,TextDecoder,performance,
   setBusy(){},paintLive(){},projectionLoaded:()=>false,headers:()=>({}),requestAnimationFrame:()=>1,cancelAnimationFrame(){},
   updateAssistant(){},scrollDown(){},saveChat(){},settlePending(){},toast(){},fmt:String,tr:(_k,s)=>s,userText:m=>m.text,
