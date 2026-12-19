@@ -52,33 +52,34 @@ cmake --build build-q4opt --target strata -j 4
 
 ## 3. Download and prepare the model
 
-Download the IQ3_XXS model and its n-gram (PLE) table from the same pinned ISTA revision. BF16 is ISTA’s recommended table and takes 40.96 GB. For the smaller 21.76 GB table, change `format=BF16` to `format=Q8_0` before running the block. Both work with the same model file. [ISTA model files](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/tree/57c1c9fe6aeb68330d48cbe970f17e514896ba88)
+This downloads [Swift IQ3_XXS](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF/tree/e7d39139c8de44ba535ae9b10c56bfa34870f160) and the shared n-gram (PLE) table. BF16 is ISTA’s recommended table and takes 40.96 GB. For the smaller 21.76 GB table, change `format=BF16` to `format=Q8_0` before running the block. Both work with the same model file. [ISTA model files](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/tree/57c1c9fe6aeb68330d48cbe970f17e514896ba88)
 
 ```sh
 export MODEL_DIR="$HOME/Documents/Strata/models/qwen4-35b-a3b"
-export PACK="$HOME/Documents/Strata/packs/qwen4-35b-a3b-gsq-iq3_xxs"
+export PACK="$HOME/Documents/Strata/packs/qwen4-35b-a3b-swift-iq3_xxs"
 mkdir -p "$MODEL_DIR" "$PACK"
-first="$MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+swift=https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/e7d39139c8de44ba535ae9b10c56bfa34870f160
+first="$MODEL_DIR/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
 format=BF16
 table="Qwen4-35B-A3B-ngram-$format.gguf"
 ista=https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/57c1c9fe6aeb68330d48cbe970f17e514896ba88
 
-curl -fL --retry 3 -C - "$ista/${first##*/}" -o "$first"
+curl -fL --retry 3 -C - "$swift/${first##*/}" -o "$first"
 curl -fL --retry 3 -C - "$ista/ngram/$table" -o "$MODEL_DIR/$table"
 case "$format" in
   BF16) table_sha=7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49 ;;
   Q8_0) table_sha=537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e ;;
 esac
 printf '%s  %s\n' \
-  6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033 "$first" \
+  f16bc2bd2fec98d1b9157920e7d02cd7aa7aa5f6d7fa950d97e5a02ca3ec1a8c "$first" \
   "$table_sha" "$MODEL_DIR/$table" | sha256sum -c -
 ```
 
 Wait for both files to show **OK**. If a download stops early, run the same block again to resume it. Once both files pass, run this block to prepare the model for Strata.
 
 ```sh
-.venv/bin/python terminal/tools/qwen4_split_gguf.py --gguf "$first" --out "$MODEL_DIR/trunk40-GSQ-IQ3_XXS.gguf"
-.venv/bin/python terminal/tools/iq_pack.py --gguf "$MODEL_DIR/trunk40-GSQ-IQ3_XXS.gguf" --out "$PACK" --compat-bf16
+.venv/bin/python terminal/tools/qwen4_split_gguf.py --gguf "$first" --out "$MODEL_DIR/trunk40-SWIFT-IQ3_XXS.gguf"
+.venv/bin/python terminal/tools/iq_pack.py --gguf "$MODEL_DIR/trunk40-SWIFT-IQ3_XXS.gguf" --out "$PACK" --compat-bf16
 .venv/bin/python terminal/tools/qwen4_mtp_rt.py --gguf "$first" --out "$MODEL_DIR/mtp-rt-gsq-native-20261207" --experts native
 ```
 
@@ -154,10 +155,18 @@ An earlier source build (rx9060.17) served both text and an image through this A
 <details>
 <summary>Change the port, context size or chat cache</summary>
 
-Set `PORT=8081` if 8080 is occupied. Set `CTX=262144` for a smaller context than the default 524,288 tokens. The launcher finds ISTA’s table in `MODEL_DIR` or its `ngram/` subfolder, preferring BF16 when both formats are present. It also recognizes the standard IQ3_XXS second-shard filename and the previous Unsloth filename. Set `PLE=/path/to/table.gguf` to select a particular file. The launcher uses a systemd user scope to avoid swap when available. `NOSWAP=0` skips that step.
+Set `PORT=8081` if 8080 is occupied. Set `CTX=262144` for a smaller context than the default 524,288 tokens. The launcher finds ISTA’s table in `MODEL_DIR` or its `ngram/` subfolder, preferring BF16 when both formats are present. It also recognizes the standard Swift IQ3_XXS second-shard filename. Set `PLE=/path/to/table.gguf` to select a particular file. The launcher uses a systemd user scope to avoid swap when available. `NOSWAP=0` skips that step.
 
 Source builds keep the conversation cache in RAM by default. To reuse a chat after a restart, add `--chat-cache-dir /mnt/data/strata-chat-cache` to the end of your command from step 4. Replace the example path with a dedicated folder on the drive where you want Strata to write snapshots.
 
-Use the same directory on the next launch. With this option, switching chats and stopping the server can both write snapshots. Omit it on any launch to use RAM only.
+Use the same directory on the next launch. Switching chats and stopping the server can both write snapshots. The pinned local installation uses its configured HDD by default. Set `CHAT_CACHE_DIR=` to use RAM only.
+
+The pinned launcher skips a full snapshot when a text follow-up rewinds up to 512 tokens of the same conversation. Returning to that branch may require reading its short tail again. Use `qwen4 --conversation-cache-rewind-keep 0` to restore the previous behavior.
+
+On the pinned installation, plain `qwen4` uses Swift IQ3_XXS on rx39 and defaults to high reasoning. Use `--iq3s` for Swift IQ3_S. Saved chats for rx39 use a separate `rx39/` directory. Run `STRATA_PF_FUSE_COMBINE_WRITE=0 qwen4` to use rx32 and its cache.
+
+`qwen4 --abliterated` and `qwen4 --uncensored` both select Huihui Swift GSQ-RCO IQ3_XXS. Add `--iq3s` for IQ3_S. These presets use xhigh reasoning and keep separate chat settings and caches. They require `trunk40-HUIHUI-<QUANT>.gguf` and the matching `qwen4-35b-a3b-huihui-<quant>` pack. To use different weights, set `TRUNK` and `PACK` to the matching files. Keep tool approvals on when working with untrusted content.
+
+Stop the server and run `qwen4 --clean-cache` to delete saved conversation snapshots and exit. If you set a custom directory or chose another quant, pass the same options when cleaning, for example `qwen4 --iq3s --clean-cache --chat-cache-dir /mnt/data/strata-chat-cache`. Each variant and quant has its own cache. Cleanup covers rx32, rx38 and rx39, refuses an active cache, and leaves client chat history and model files alone.
 
 </details>

@@ -4,7 +4,7 @@ from pathlib import Path
 CTRL = Path.home() / ".local/share/strata/components/control/0.1.75.0"
 sys.path.insert(0, str(CTRL / "tools"))
 import strata_tokenizer as ST
-tp = Path.home() / "Documents/Strata/packs/qwen4-35b-a3b-ud-iq3_s/tokenizer"
+tp = Path.home() / "Documents/Strata/packs/qwen4-35b-a3b-swift-iq3_xxs/tokenizer"
 vocab = json.loads((tp / "vocab.json").read_text(encoding="utf-8"))
 tokens = [None] * len(vocab)
 for t, i in vocab.items():

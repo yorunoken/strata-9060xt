@@ -2,7 +2,7 @@
 # Round 127 (2026-12-12; user: "try it anyways to see what happens"): Betelgeuse's 195 t/s copy prompt on this card, the MTP
 # launcher against DFlash2. Their drafter is the RadixArk one of batch 94 (all 22 norm tensors identical), stored as MXFP4, so
 # DF2_PACK is our Q8_0 pack of it. Arms: mtp, d0 (windows always 8 wide, as their --spec-draft-p-min 0), d35 (batch 94's
-# best), order A B C C B A, ISTA IQ3_XXS as theirs. Suites: betel (raw copy prompt + their two short chats), think
+# best), order A B C C B A, Swift IQ3_XXS. Suites: betel (raw copy prompt + their two short chats), think
 # (3 x 1500 tokens, default sampling), edit (whole files, 1000 tokens). ~15 min of GPU. SMOKE=NAME: one short d0 arm.
 # FAIR=1: only d35r (d35 with DF2_RESERVE_MIB=100: the launcher's 700 left ~800 MiB of VRAM unused, ~800 slots fewer than
 # the MTP) around a third mtp arm.
@@ -35,11 +35,11 @@ for a, b in (('if svc.model_arch != "hy4-flash":', 'if False:'),
     s = s.replace(a, b)
 open(p, "w").write(s)
 PY
-export CTRL=$ctl EXTRA=--ista VISION=0 VRAM_GUARD_MIB=300 STRATA_DECODE_TIMING=1 REPS=1 EDIT_MAX=1000
+export CTRL=$ctl EXTRA=--swift VISION=0 VRAM_GUARD_MIB=300 STRATA_DECODE_TIMING=1 REPS=1 EDIT_MAX=1000
 arm() {
   local n=$1 s=$2; shift 2
   [ -e "$here/runs/b127-GAME" ] && { echo "$n skipped: a game started"; return; }
-  cat "$M/trunk40-GSQ-IQ3_XXS.gguf" > /dev/null
+  cat "$M/trunk40-SWIFT-IQ3_XXS.gguf" > /dev/null
   echo "== $(date +%T) b127-$n"
   env "$@" "$here/launch-check.sh" "b127-$n" "$s" > "$here/runs/b127-$n.out" 2>&1 || echo "b127-$n failed: $(tail -3 "$here/runs/b127-$n.out")"
 }

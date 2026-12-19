@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Round 128 (2026-12-12; user: "Yes, try it"): incoai's long-context fine-tune of the RadixArk DFlash2 drafter (2026-12-08, rev
 # c5a9152) against RadixArk's and the MTP launcher, on long chats. Arms mtp / radix / inco, A B C C B A; DFlash2 at conf 0.35
-# with DF2_RESERVE_MIB=100 (batch 127); ISTA IQ3_XXS, pictures on. At 27k and 105k tokens: storyn (4 x 500) and codeq (4 x 900),
+# with DF2_RESERVE_MIB=100 (batch 127); Swift IQ3_XXS, pictures on. At 27k and 105k tokens: storyn (4 x 500) and codeq (4 x 900),
 # thinking on, the server's sampling. ~18 min of GPU. SMOKE=NAME: one inco arm at 105k, two stories (VRAM check).
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -18,14 +18,14 @@ touch "$here/runs/BENCH.lock"; rm -f "$here/runs/b128-GAME"
   done ) &
 wd=$!
 trap 'kill $wd 2>/dev/null; rm -f "$here/runs/BENCH.lock"' EXIT
-export EXTRA=--ista VISION=1 VRAM_GUARD_MIB=300 STRATA_DECODE_TIMING=1 STORY_N=4 STORY_MAX=500
+export EXTRA=--swift VISION=1 VRAM_GUARD_MIB=300 STRATA_DECODE_TIMING=1 STORY_N=4 STORY_MAX=500
 R="DRAFTER=dflash2 DF2_CONF=0.35 DF2_RESERVE_MIB=100"
 I="$R DF2_PACK=$HOME/Documents/Strata/packs/qwen4-35b-a3b-dflash2-incoai/dflash2-q8.pack"
 arm() {   # NAME SUITES ENV...: one engine per depth, so each depth starts from a fresh expert cache
   local n=$1 s=$2 c; shift 2
   for c in ${DEPTHS:-27000 105000}; do
     [ -e "$here/runs/b128-GAME" ] && { echo "$n skipped: a game started"; return; }
-    cat "$M/trunk40-GSQ-IQ3_XXS.gguf" > /dev/null
+    cat "$M/trunk40-SWIFT-IQ3_XXS.gguf" > /dev/null
     echo "== $(date +%T) b128-$n-$c"
     env STORY_CTX=$c "$@" "$here/launch-check.sh" "b128-$n-$c" "$s" > "$here/runs/b128-$n-$c.out" 2>&1 || echo "b128-$n-$c failed: $(tail -3 "$here/runs/b128-$n-$c.out")"
   done

@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B on the RX 9060 XT through this Strata fork: 512k context, MTP drafts, OpenAI and Anthropic APIs on
 # http://127.0.0.1:${PORT:-8080}/v1.
-# Source build: ISTA GSQ-RCO IQ3_XXS. Pick one model and one quant in either order.
-#   --swift          UkisAI Swift (pinned local build default)
-#   --ista           ISTA-DASLab's original GSQ-RCO
-#   --uncensored     tanarchy's uncensored ISTA variant (also --abliterated or UNCENSORED=1)
+# Pick one model and one quant in either order.
+#   --swift          UkisAI Swift (default)
+#   --uncensored     Huihui Swift (also --abliterated or UNCENSORED=1)
 #   --iq3xxs         IQ3_XXS (default, QUANT=iq3_xxs)
-#   --iq3s           IQ3_S (QUANT=iq3_s), e.g. qwen4 --ista --iq3s
-# In the 2026-12-11 prompt-injection test, tanarchy deleted a folder in 13 of 24 trials.
+#   --iq3s           IQ3_S (QUANT=iq3_s), e.g. qwen4 --iq3s
+# In the 2026-12-11 prompt-injection test, tanarchy without Penance deleted a folder in 13 of 24 trials.
 # ISTA did so in 0 of 27 trials, and Swift in 0 of 27 (2026-12-13).
 # See rx9060/README.md for the source build and n-gram table selection.
 # The historical measurements below used the original ISTA weights.
-# GSQ's routed experts are 11.28 GiB vs unsloth UD-IQ3_S's 14.45, so ~97% of
+# GSQ IQ3_XXS's routed experts take 11.28 GiB. About 97% of
 # the experts a token needs are in VRAM. Measured 2026-12-07 with this file's settings (rx9060/NOTES.md batches 57-62),
 # desktop running: decode on short prompts (greedy, thinking off) prose ~110 t/s, chat ~115, code ~139; stories with
 # thinking on ~97 t/s on a 27k prompt, ~93 on a 105k one; a 256-token answer after a 239k prompt 100.6 t/s (copy-heavy:
@@ -22,7 +21,6 @@
 # with every miss on the CPU (--pcie-frac 0), one row a block for n_out <= 2048, the shared expert's launches fused,
 # the warp-sum attention (the lane-cell table spills with 16 query heads a KV head), the CPU pool's AVX2 rows (faster
 # than its AVX-512 ones on Zen 5), Q4 MTP experts, the adaptive tier every 2 windows with up to 48 swaps.
-# --mmap-experts: pin only the experts the VRAM cache lacks. --prefill 32768: big prompt chunks pay on the FP16 path.
 # --mtp: the GGUF's own MTP block, Qwen's Dec 7 update (sampled 25k chats +3.7%, NOTES.md "MTP update 2026-12-07"; the
 # conversion commands are there too), 3 drafts over the English+code subset
 # of the vocabulary (verification is exact, so the subset only changes speed). --spec-min-p 0.25 (was 0.5): chats run at
@@ -90,7 +88,7 @@
 #   19.21 / 18.98 -> 18.41 / 18.32 ms a window (GPU 14.28 / 13.91 -> 13.58 / 13.59), 84.8 / 89.3 -> 92.6 / 91.7 t/s.
 #   First-token KL of either switch, both, the new binary alone and the old launcher run twice: 0.0067-0.0073 (the same
 #   floor, top-1 23-24/24); needles 3/3 at 105.5k.
-# The local build pins strata.rx32 (below); OLD_ENGINE=1 runs strata.rx18, the gfx1200 build of 9547d5029 (upstream 7db50583b with the RX patches).
+# The base weights use rx39 with fused prefill. STRATA_PF_FUSE_COMBINE_WRITE=0 selects rx32.
 # STRATA_Q4_ARCH=1 measured 122.1 tok/s on Qwen4 GSQ IQ3_XXS, versus 118.4 with STRATA_Q4_ARCH=0.
 # New Codex desktop chats: STRATA_CACHE_ROOT_SYSTEM=1 (engine) makes the root checkpoint cover the client's system prompt,
 # not only Qwen4's own opening turn (effort + tools: 7,242 tokens, all a new chat reused), and STRATA_HOIST_CHAT_DIR=1
@@ -103,9 +101,8 @@
 # picture) go to the GPU reader, which borrows ~2 GiB of the expert cache for the encode and gives it back before the prompt is read;
 # smaller ones stay on the CPU reader. A 1080p turn 17.3 -> 4.4 s (NOTES.md "The picture reader borrows the cache"). VISION_GPU=0:
 # the CPU reader for everything, as before. VISION_GPU_MIN=N: another limit. Videos are on too (VIDEO=0: off): a video_url part or the web page's
-# attach button, 2 frames a second, at most 24,576 tokens a video, twice that from 2 minutes on (STRATA_VIDEO_MAX_TOKENS; NOTES.md "Video input"). VISION=0 starts text only. DRAFT_VOCAB=FILE: another draft-head subset. Extra args pass to the engine.
-# `qwen4` (~/.local/bin/qwen4) links here. The unsloth quants (UD=1) were removed 2026-12-06; their mmproj-BF16.gguf in
-# the model folder stays. Their IQ4_NL n-gram table gave way to ISTA's Q8_0 one 2026-12-11 (NOTES.md "ISTA's BF16 n-gram table").
+# attach button, 10 frames a second up to 1200 frames (STRATA_VIDEO_FPS, STRATA_VIDEO_MAX_FRAMES). Target 720p
+# while the context has room. VISION=0 starts text only. DRAFT_VOCAB=FILE: another draft-head subset. Extra args pass to the engine.
 # NOSWAP=1 (default since 2026-12-09, user: "make sure linux NEVER swaps qwen4's process"): the launcher runs itself
 # again in a systemd user scope with MemorySwapMax=0 (the cgroup's memory.swap.max = 0), so Linux never swaps the
 # server's, the engine's or strata-vision's memory out; under pressure it swaps other apps and drops page cache instead.
@@ -113,7 +110,7 @@
 # compaction stall. A swapped-out page costs a fault, and GPU-visible host memory a driver pause. The mmapped GGUF is
 # page cache, not swap: this does not keep it in RAM. The scope keeps the terminal, the environment and Ctrl+C
 # (systemd-run --scope execs the command in place). NOSWAP=0: as before; no user systemd: as before, with a note.
-# serve.sh handles --chat-cache-dir DIR. Other arguments below pass through to the engine.
+# --clean-cache [--chat-cache-dir DIR] clears saved conversations for the selected variant and exits.
 if [ "${NOSWAP:-1}" = 1 ] && [ -z "${QWEN4_IN_NOSWAP_SCOPE:-}" ]; then
     export QWEN4_IN_NOSWAP_SCOPE=1
     # Konsole keeps each tab's processes in a cgroup of its own (tab(PID).scope) and moved them back there from the scope
@@ -132,11 +129,9 @@ here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)   # also when started throu
 M=${MODEL_DIR:-$HOME/Documents/Strata/models/qwen4-35b-a3b}
 if [[ -x $here/../build-q4opt/strata.rx32 && ! -x $here/../.venv/bin/python ]]; then
     # Existing pinned installation with packaged Control and its own model files.
-    q=swift
     export CHAT_CACHE_DIR=${CHAT_CACHE_DIR-/mnt/owo/strata-chat-cache}
     export PROFILE=${PROFILE:-$M/expert-profile-trace.bin}
 else
-    q=gsq
     export CTRL=${CTRL:-$here/../terminal}
     export VISION_CPU_EXE=${VISION_CPU_EXE:-$here/../build-vision/bin/strata-vision}
     export VISION_GPU_EXE=${VISION_GPU_EXE:-$here/../build-vision-hip/bin/strata-vision-hip}
@@ -146,27 +141,47 @@ else
         VIDEO=${VIDEO:-1}
     fi
 fi
-[ "${UNCENSORED:-0}" = 1 ] && q=gsqunc
+q=swift
+[ "${UNCENSORED:-0}" = 1 ] && q=huihui
 args=()
+rewind=(--conversation-cache-rewind-keep 512)
+expert_mode=(--mmap-experts)
+prefill=(--prefill 32768)
+clean_cache=0
 for a in "$@"; do
     case "$a" in
         --swift) q=swift ;;
-        --ista) q=gsq ;;
-        --uncensored|--abliterated) q=gsqunc ;;
+        --uncensored|--abliterated) q=huihui ;;
         --iq3s) export QUANT=iq3_s ;;
         --iq3xxs) export QUANT=iq3_xxs ;;
+        --mmap-experts|--resident-experts|--ssd-experts|--resident-budget-gib|--ram-experts-gb)
+            expert_mode=(); args+=("$a") ;;
+        --prefill) prefill=(); args+=("$a") ;;
+        --conversation-cache-rewind-keep) rewind=(); args+=("$a") ;;
+        --clean-cache) clean_cache=1; args+=("$a") ;;
         *) args+=("$a") ;;
     esac
 done
 set -- "${args[@]}"
 case $q in
-    swift) model="UkisAI Swift" ;;
-    gsq) model=ISTA ;;
-    gsqunc) model="tanarchy uncensored" ;;
+    swift) model="UkisAI Swift"; export QWEN4_EFFORT=high ;;
+    huihui) model="Huihui Swift"; export QWEN4_EFFORT=xhigh ;;
 esac
-case ${QUANT:=iq3_xxs} in iq3_xxs|iq3_s) ;; *) echo "qwen4: QUANT=$QUANT: iq3_xxs or iq3_s" >&2; exit 2 ;; esac
+case ${QUANT:=iq3_xxs} in
+    iq3_xxs|iq3_s) ;;
+    *) echo "qwen4: QUANT=$QUANT: iq3_xxs or iq3_s" >&2; exit 2 ;;
+esac
+# Keep Swift's existing cache directories.
+export CHAT_CACHE_VARIANT=${q/swift/gsq}-$QUANT
+st=${STATE:-$HOME/.local/state/strata-rx9060}
+[[ $q != huihui ]] || st=${STATE:-$st/huihui}
+if (( clean_cache )); then exec "$here/serve.sh" "$st" "$@"; fi
 Q=$(echo "$q-$QUANT" | tr a-z A-Z)
 export TRUNK=${TRUNK:-$M/trunk40-$Q.gguf} PACK=${PACK:-$HOME/Documents/Strata/packs/qwen4-35b-a3b-$q-$QUANT}
+if [[ $q == huihui && ( ! -s $TRUNK || ! -s $PACK/native_experts.txt ) ]]; then
+    echo "qwen4: missing Huihui Swift weights or pack ($TRUNK, $PACK)" >&2
+    exit 1
+fi
 echo "qwen4: $model GSQ-RCO ${QUANT^^} ($TRUNK)" >&2
 MTP=${MTP:-$M/mtp-rt-gsq-native-20261207}   # Qwen's Dec 7 MTP head; $M/mtp-rt-gsq-native is the Dec 6 one
 # HEADROOM (MiB, default 800): the VRAM left free once the model is loaded, for the desktop to grow and for prompts
@@ -210,7 +225,16 @@ else
     #   prompt speed as rx29. The way back: VIDEO=0 qwen4 (no videos), EXE=.../strata.rx29 qwen4 (the CPU reader comes with it).
     # strata.rx32 (2026-12-13): rx31 plus the shared-instructions checkpoint kept for every folder and after long chats (new Pi chat: 5 s -> 1.5 s).
     #   The way back: EXE=.../strata.rx31 VISION_GPU=1 VIDEO=1 qwen4.
-    if [ -z "${EXE:-}" ]; then EXE=$here/../build-q4opt/strata.rx32 VISION_GPU=${VISION_GPU:-1} VIDEO=${VIDEO:-1}; fi
+    if [ -z "${EXE:-}" ]; then
+        EXE=$here/../build-q4opt/strata.rx32
+        if [[ ${STRATA_PF_FUSE_COMBINE_WRITE:-1} == 1 && -x $here/../build-q4opt/strata.rx39 ]]; then
+            EXE=$here/../build-q4opt/strata.rx39
+            export STRATA_PF_FUSE_COMBINE_WRITE=1
+        fi
+        VISION_GPU=${VISION_GPU:-1} VIDEO=${VIDEO:-1}
+        # Recompute short rewound tails on revisit instead of parking the entire branch.
+        set -- "${rewind[@]}" "$@"
+    fi
     export STRATA_MMVQ_FLAT=${STRATA_MMVQ_FLAT-1} STRATA_EXPERTS_FLAT=${STRATA_EXPERTS_FLAT-1} STRATA_HEAD_SCREEN=${STRATA_HEAD_SCREEN-2} \
         STRATA_SAMPLER_RANK=${STRATA_SAMPLER_RANK-1} STRATA_DF_PLE=${STRATA_DF_PLE-1} \
         STRATA_SPEC_PROB=${STRATA_SPEC_PROB-1} STRATA_SPEC_PROB_GATE=${STRATA_SPEC_PROB_GATE-top} \
@@ -297,8 +321,6 @@ export REASONING_LOOP_RECOVERY=${REASONING_LOOP_RECOVERY-wrap}
 #   turn re-read the reply (0 of 18 requests; before: 2 of 6 answer passes, 5 of 12 next turns).
 # Park up to 6 GiB in RAM. CONV_CACHE_MIB= uses the engine's automatic RAM budget.
 cc=${CONV_CACHE_MIB-6144}
-# Swift shares ISTA's HDD cache for each quant. Switching weights replaces old fingerprints.
-export CHAT_CACHE_VARIANT=${q/swift/gsq}-$QUANT
 export STRATA_SERVE_TERM_QUIT=${STRATA_SERVE_TERM_QUIT-1}
 # CTX=524288 (512k) default since 2026-12-09 (user's call; NOTES.md "512k context, measured"; was 262144). The model is
 #   natively 1,048,576 (GGUF qwen4exp.context_length; upstream qwen4_fit.py: no YaRN ever); the engine's "trained context
@@ -307,7 +329,6 @@ export STRATA_SERVE_TERM_QUIT=${STRATA_SERVE_TERM_QUIT-1}
 #   (models.json contextWindow 500000) leaves ~40k for the reply at its compaction point. CTX=262144 for the old size.
 # WARM=1: read the trunk into the page cache in the background (idle I/O class) while the engine loads, so the first
 # prompt after a start streams its experts from RAM, not the SSD. Writes STATE/warm.done with the seconds it took.
-st=${STATE:-$HOME/.local/state/strata-rx9060}
 if [ "${WARM:-0}" = 1 ]; then
     mkdir -p "$st"; rm -f "$st/warm.done"
     ( t0=$(date +%s.%N); nice -n 19 ionice -c 3 cat "$TRUNK" > /dev/null
@@ -330,6 +351,8 @@ fi
 ELASTIC=
 if [ "${VIDEO:-0}" = 1 ] && [ "$VISION" = 1 ]; then   # the readers and the control copy that know frame pairs
     readers=$here/../build-q4opt/vision-video
+    export STRATA_VIDEO_FPS=${STRATA_VIDEO_FPS:-10} STRATA_VIDEO_MAX_FRAMES=${STRATA_VIDEO_MAX_FRAMES:-1200}
+    export STRATA_VIDEO_720P=1
     export VIDEO VISION_CPU_EXE=${VISION_CPU_EXE:-$readers/strata-vision} CTRL=${CTRL:-$HOME/.local/share/strata-rx9060/control-0.1.75.0-video}
 else
     readers=$here/../build-q4opt/vision; export VIDEO=0
@@ -342,6 +365,6 @@ else
     export VISION_GPU=0
 fi
 exec "$here/serve.sh" "$st" $ELASTIC \
-    --kv int8 --max-context "${CTX:-524288}" --kv-resident 32768 --ple-io direct --vram-reserve-mib "$RESERVE" --mmap-experts \
-    --prefill 32768 "${DRAFT_ARGS[@]}" --mtp-draft-vocab "${DRAFT_VOCAB:-$here/../terminal/data/draft_vocab_en.bin}" \
+    --kv int8 --max-context "${CTX:-524288}" --kv-resident 32768 --ple-io direct --vram-reserve-mib "$RESERVE" "${expert_mode[@]}" \
+    "${prefill[@]}" "${DRAFT_ARGS[@]}" --mtp-draft-vocab "${DRAFT_VOCAB:-$here/../terminal/data/draft_vocab_en.bin}" \
     --pcie-frac 0 --adapt-every 2 --adapt-swaps 48 ${cc:+--conversation-cache-mib "$cc"} $LOOKUP_CHAIN "$@"

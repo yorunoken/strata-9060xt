@@ -24,7 +24,7 @@ shift 2
 out=$here/runs/$name
 mkdir "$out"
 fincore -b -o RES,SIZE,FILE "$trunk" "$pack/dense.bin" > "$out/cache-before.txt"
-python3 - "$trunk" "$pack" "$m/mtp-rt-gsq-native" "$m/mmproj-BF16.gguf" "$m/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf" <<'PY'
+python3 - "$trunk" "$pack" "$m/mtp-rt-gsq-native" "$m/mmproj-BF16.gguf" "$m/Qwen4-35B-A3B-ngram-BF16.gguf" <<'PY'
 import os, sys
 from pathlib import Path
 for arg in map(Path, sys.argv[1:]):

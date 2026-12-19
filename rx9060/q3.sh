@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Queue 3: decode, MTP drafter from the GGUF's blk.40 (IQ4_NL experts) vs none. 256k, mmap experts, reserve 2560, prompt chunks 32768.
+# Queue 3: decode, ISTA MTP drafter vs none. 256k, mmap experts, reserve 2560, prompt chunks 32768.
 cd "$(dirname "$0")"
-MTP=$HOME/Documents/Strata/models/qwen4-35b-a3b/mtp-rt-ud-iq3s
+MTP=$HOME/Documents/Strata/models/qwen4-35b-a3b/mtp-rt-gsq-native-20261207
 common=(--kv int8 --max-context 262144 --kv-resident 32768 --ple-io direct --vram-reserve-mib 2560 --mmap-experts --prefill 32768)
 arm() { name=$1; shift; echo "== $name"; STRATA_ARENA_PIN_GIB=6 STRATA_ARENA_LOCK=0 ./run.sh runs/$name "smoke decode" "${common[@]}" "$@"; [ ! -f runs/$name/TRIP ]; }
 STRATA_DECODE_TIMING=1 arm d1-nomtp --spec 2 &&

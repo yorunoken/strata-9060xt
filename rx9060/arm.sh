@@ -3,7 +3,7 @@
 # usage: arm.sh NAME "SUITES" [extra engine args...]   env: REPS, EXE, STRATA_*
 here=$(cd "$(dirname "$0")" && pwd)
 name=$1; suites=$2; shift 2
-MTP=$HOME/Documents/Strata/models/qwen4-35b-a3b/mtp-rt-ud-iq3s
+MTP=$HOME/Documents/Strata/models/qwen4-35b-a3b/mtp-rt-gsq-native-20261207
 # ROCm's free-VRAM figure ignores the desktop's graphics memory: keep the tested headroom (2560 MiB at a 1280 MiB desktop).
 gpu=$(for c in /sys/class/drm/card[0-9]*/device; do echo "$(cat "$c/mem_info_vram_total" 2>/dev/null || echo 0) $c"; done | sort -n | tail -1 | cut -d" " -f2)
 used=$(( $(cat "$gpu/mem_info_vram_used") / 1048576 ))

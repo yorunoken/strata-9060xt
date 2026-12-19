@@ -28,7 +28,7 @@ import quant_quality as QQ  # noqa: E402
 
 BASE = "209be8e61"
 DOCS = [("prose", "docs/DETAILS.md"), ("cpp", "engine/src/program/generate.cpp"), ("python", "terminal/serve/frontend.py")]
-TOKENIZER = pathlib.Path.home() / "Documents/Strata/packs/qwen4-35b-a3b-gsq-iq3_xxs/tokenizer"
+TOKENIZER = pathlib.Path.home() / "Documents/Strata/packs/qwen4-35b-a3b-swift-iq3_xxs/tokenizer"
 CTRL = pathlib.Path.home() / ".local/share/strata/components/control/0.1.75.0"
 
 
