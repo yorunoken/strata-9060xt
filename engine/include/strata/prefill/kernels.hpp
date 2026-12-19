@@ -35,8 +35,8 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false, bool r16 = false);
-/// CUDA (STRATA_PF_FUSE_COMBINE_WRITE, desktop sm_120 default on / =0 opt-out): returns whether the 1-block-per-token
-/// fused write / MoE-combine+write path is enabled on the current CUDA device.
+/// STRATA_PF_FUSE_COMBINE_WRITE enables fused MoE combine and write on HIP, including gfx1200 q4_lite.
+/// Desktop sm_120 also uses the one-block write and defaults to on.
 bool pf_fuse_combine_write_on();
 /// CUDA (STRATA_PF_FUSE_INJECT): gr_write_norm_rs + fused next-half HC inject dot product into inj_next_out [T, HC].
 /// Deterministic 1-block-per-token (0 atomics, 0 memsets). Falls back cleanly if alignment / backend unsupported.
@@ -44,7 +44,7 @@ bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_
                              const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
                              int64_t T, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0,
                              bool f16img = false, bool r16 = false);
-/// CUDA (STRATA_PF_FUSE_COMBINE_WRITE): fused FP32 moe_combine + gr_write_norm_rs (eliminates bo DRAM round-trip,
+/// CUDA and HIP: fused FP32 moe_combine + gr_write_norm_rs (eliminates bo DRAM round-trip,
 /// 100% bit-exact vs moe_combine4_kernel + gr_write_norm_rs_kernel). Returns false if alignment / backend unsupported.
 bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,

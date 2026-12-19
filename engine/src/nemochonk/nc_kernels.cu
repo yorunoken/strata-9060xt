@@ -4974,6 +4974,8 @@ __device__ __forceinline__ uint64_t nc_globaltimer_ns() {
     uint64_t t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#elif defined(__HIP_PLATFORM_AMD__)
+    return wall_clock64() * 10ull;  // RDNA wall clock ticks at 100 MHz.
 #else
     return 0ULL;
 #endif

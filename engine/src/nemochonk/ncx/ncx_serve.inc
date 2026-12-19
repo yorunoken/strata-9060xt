@@ -298,7 +298,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
-        const int ppc = (mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int ppc = (has_img || (mtp_live && !e.fixed_hot)) ? tmax : e.pp_begin(n - o, tmax);
         while (o < n) {
             int T = std::min(ppc, n - o);
             const int to4k = 4096 - (o % 4096);
@@ -308,8 +308,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (mtp_live) {
                 Engine::Mtp& mm = e.mtp;
                 if (have_prev) { int t0i = ids[(size_t)o]; mtp_kv_only(e, &t0i, mm.h_prev, 1); }
-                if (T > 1) mtp_kv_only(e, ids.data() + o + 1, e.d_final_h, T - 1);
+                // Only the target borrows larger buffers. The draft workspace still holds tmax rows.
+                for (int j = 0; j < T - 1; j += tmax) {
+                    if (e.pp_on && (have_prev || j)) CK(cudaStreamSynchronize(e.st));  // embed_rows reuses pinned host storage
+                    mtp_kv_only(e, ids.data() + o + 1 + j, e.d_final_h + (size_t)j * H, std::min(tmax, T - 1 - j));
+                }
                 CK(cudaMemcpyAsync(mm.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                if (e.pp_on) CK(cudaStreamSynchronize(e.st));
                 have_prev = true;
             }
             o += T;
@@ -322,6 +327,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 last_pp = nw;
             }
             if (stop_req()) { stopped = true; break; }
+        }
+        // Account for restoring the borrowed expert slots in prefill, as in the engine benchmark.
+        if (e.pp_on && (mtp_live || e.fixed_hot)) {
+            e.pp_end();
+            CK(cudaStreamSynchronize(e.st));
         }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
@@ -349,6 +359,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const char* finish = "length";
         const double tg0 = now_s();
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
+        unsigned long long mtp_drafted = 0, mtp_accepted = 0;
         // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
         if (temp <= 0.f && g_serve_spec) {
@@ -398,6 +409,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
+            mtp_drafted = S.st.drafted[2]; mtp_accepted = S.st.accepted[2];
             next = -1;
             if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
         }
@@ -417,7 +429,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
-        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
+        std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused, (unsigned long long)(e.tier.hits - h0),
                     (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
         if (look_drafted || pred_drafted)
             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
