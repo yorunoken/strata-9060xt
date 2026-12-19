@@ -2934,3 +2934,42 @@ restart (12.9 s for 170k), tools switched in the middle of one long chat, a few 
    Temperature 0, the same request: cold and repeated answers are identical on both engines; after a long chat in between, the answer differs from the cold one on both (as before, batch shapes).
    Launcher defaults on rx32: smoke and both pictures fine. Docs check passes. Not run on rx32: the decode suites (the change is in the checkpoint code only).
    Test scripts were scratch files; the runs are in runs/pi-first, pi-rx31, pi-rx32, pi-rx31b, pi-rx32b, rx32-final.
+
+## SoloSpec (NVIDIA), looked at 2026-12-14 (user: x.com/bebuu_ai/status/2132245429672927303; reading only, nothing run or downloaded for the engine)
+
+The model drafts for itself: a LoRA turns it into a block drafter, then it verifies with the LoRA off. Paper: nvlabs.github.io/SoloSpec,
+weights: huggingface.co/collections/nvidia/solospec-releases.
+- **Nothing to run.** Adapters are out for Qwen3.8-27B, Nemotron-3.5-Lightning-30B-A3B and DiffusionGemma-26B-A4B. None for Qwen4-35B-A3B;
+  the paper's Qwen3.6-35B-A3B one is not in the collection. Each adapter is trained for its own target.
+- **The 3.65x is against no drafting at all**, on the dense 27B (DGX Spark). On Qwen3.6-35B-A3B, the closest model to ours, against that
+  model's MTP (Tables 4-6, temperature 1, means): RTX PRO 6000 1.60 / 1.39 = 1.15x, GB300 1.36 / 1.33 = 1.02x, Spark 1.52 / 1.39 = 1.09x.
+- **Estimate for this card (arithmetic on batch 91, not measured): a tie at best.** The draft is a full model pass, ~12 ms (verify
+  extrapolated to T = 1), where the MTP's is ~2. Verify 30 ms at T = 8, ~51 at T = 16. Break-even against batch 91's prose (1.88 tokens in
+  19.12 ms): ~4.1 tokens a window at 8 wide, ~6.2 at 16. The paper accepts 5.0-6.5 with a 16-node tree on FP8 attention / NVFP4 experts.
+  DFlash2 landed well under its model card here (batches 127-128).
+- Its side ideas do not carry over: trees need cheap extra verify tokens (ours cost ~2.6 ms each), a short drafter attention window is
+  --mtp-window (4096 / 2048 gained nothing, batch 47).
+- Training our own: 204M target-generated tokens for the paper's Qwen3.6 comparison checkpoint. Not on this card.
+- Look again if someone releases a Qwen4-35B-A3B adapter, above all a one-pass one (draft and verify share a pass; on the 27B and Gemma 31B only so far).
+
+## Gemini kernel review (2026-12-18, saved measurements only)
+
+Profile the default Swift IQ3_XXS launcher on rx39 first. The source says rx9060.41. Gemini used the Dec 12
+`strata.flat` run in `runs/p134-trace`, which mixes prefill and decode and predates packed prompt attention,
+flat experts, head screening and fused combine/write. Measure the two phases separately with the same expert cache size.
+
+- **Prefill first choice:** in `prompt_attn_wmma_body`, RPF looks up the next row but leaves its K/V loads until the
+  next iteration. Try overlapping those loads with the current P × V while keeping split precision. Check register
+  use, spills and output parity on the packed path. The old unpacked kernel took 916 ms across 20 calls.
+- **Decode first choice:** repack the Q8_0 hyper-connection up weights. The standalone trial alongside batch 118
+  replaced 48 narrow loads with six wide loads per lane and saved ~1.9 µs per cold launch. At 71 launches per
+  17.2 ms window that would save ~0.8% if it carries over. Account for prompt dequantization and startup checks.
+  Leave down alone for now (T=3 cold bench ~270 GB/s).
+- **MoE combine:** in `runs/p134-trace/prof/1172046_kernel_trace.csv`, 11,480 `combine_k10_vec4_hits<true, true>`
+  calls had a 4.60 µs median, 25.48 µs p95 and 30.11 µs mean. Four calls accounted for 38.6% of the 345.64 ms
+  total. The longest took 72.03 ms. The engine logged a 172 ms driver pause during the 500-token request.
+  Its overlap with those calls is unknown. Time the CPU flag wait separately from the miss reads before changing either.
+- **Lower priority, unmeasured:** stage activations in LDS and double-buffer HIP `gr_upmix_kernel`. Check occupancy
+  before testing two or four waves per block in `mmvq_flat_kernel` with head screening enabled.
+- **Skip the existing dense INT8 path.** Batch 68 already measured it at 1.7–2.7× slower than tuned hipBLASLt.
+  At 16,384 tokens QKV took 8.3 ms in FP16 versus 13.6–17.7 ms in INT8. Revisit only with a faster tile.

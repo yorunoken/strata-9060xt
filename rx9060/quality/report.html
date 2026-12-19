@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Qwen4 · Quant comparison</title>
+<style>
+:root{color-scheme:dark;--bg:#101417;--panel:#171d21;--line:#303b41;--muted:#a2b1bb;--ink:#edf3f6;--mint:#66e0c0;--warn:#ffc181}
+*{box-sizing:border-box}
+body{max-width:1280px;margin:auto;padding:30px 4vw 60px;background:var(--bg);color:var(--ink);font:15px/1.5 "Noto Sans",Arial,sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,3vw,32px);letter-spacing:-1px}h2{font-size:19px;letter-spacing:-.4px}
+small,.muted,p,label,summary{color:var(--muted);font-size:13px}
+.kicker{color:var(--mint);font:600 13px "DejaVu Sans Mono",monospace;letter-spacing:1px}
+header,.row,.controls,.choices{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.controls,.choices{justify-content:flex-start}
+header{padding-bottom:20px;border-bottom:1px solid var(--line)}
+select,button{background:var(--panel);color:var(--ink);font:inherit;font-size:14px;cursor:pointer;border:1px solid #48545b;border-radius:6px;padding:8px 12px;min-height:42px;max-width:100%}
+button:hover,select:hover,summary:hover{color:var(--mint);border-color:var(--mint)}
+:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
+button[aria-pressed=true]{color:#112822;background:var(--mint);border-color:var(--mint);font-weight:600}
+label{display:grid;gap:4px}
+.choices{margin:20px 0;gap:6px}
+.choices button{font-size:13px;padding:7px 12px;border-radius:5px}
+section{margin-top:26px}
+.plot{background:var(--panel);border:1px solid var(--line);padding:20px 24px 16px;border-radius:10px;margin-top:0}
+.chart{margin:32px 28px 40px 46px;height:210px;position:relative;color:var(--muted);font-size:12px}
+.grid{position:absolute;width:100%;border-top:1px dashed #38444a;pointer-events:none}
+.grid span{position:absolute;right:calc(100% + 10px);transform:translateY(-50%)}
+.xtick{position:absolute;top:100%;transform:translate(-50%,8px)}
+.point{position:absolute;transform:translate(-50%,50%);border:none;padding:0;background:transparent;min-height:36px;width:36px;border-radius:50%;display:grid;place-items:center}
+.point:before,.dot{content:"";display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--color)}
+.point:before{width:15px;height:15px;box-shadow:0 0 0 4px var(--panel)}
+.point:hover,.point:focus-visible{z-index:2}
+.point:hover:before,.point:focus-visible:before{outline:2px solid white}
+.dot{margin-right:9px}
+#readout{min-height:24px;font-size:14px;color:var(--ink)}
+.center{text-align:center}
+.scroll{overflow-x:auto;margin:10px 0;border-block:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px}
+th,td{text-align:right;padding:12px 10px}th:first-child,td:first-child{text-align:left;padding-left:4px}
+th{font-size:12px;font-weight:500;color:var(--muted)}
+tr+tr,tbody tr{border-top:1px solid var(--line)}
+tbody tr:hover{background:var(--panel)}
+td button{border:none;min-height:0;background:none;padding:0;font-weight:600}
+td strong,.good,a{color:var(--mint)}
+.warn{color:var(--warn)}
+#paired{margin-top:12px}
+#pairText{margin:12px 0;color:var(--ink);font-size:15px}
+#answers{margin-top:14px}
+details{border-top:1px solid var(--line)}
+summary{cursor:pointer;padding:13px 0}
+summary strong{font-size:14px;color:var(--ink);display:inline-block;min-width:104px}
+summary span{margin-right:14px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.55 "DejaVu Sans Mono",monospace;max-height:410px;overflow:auto;margin:8px 0 16px}
+.answer{background:var(--panel);padding:16px;border-radius:6px;margin-bottom:14px}
+.answer p{overflow-wrap:anywhere}
+#methods{margin-top:26px}#methods p{margin-bottom:10px;max-width:94ch}
+[hidden]{display:none!important}
+@media(min-width:691px){#picker{display:none}}
+@media(max-width:690px){
+body{padding:20px 14px 40px}select,button{min-height:44px}
+.plot{padding:16px 12px}.chart{margin:30px 20px 38px 40px;height:180px}
+.choices{display:none}.plot{margin-top:16px}.controls{gap:8px}
+td:first-child,th:first-child{position:sticky;left:0;background:var(--bg);padding-right:12px}
+td button{min-height:44px}td{padding-block:4px}
+}
+</style>
+<header>
+  <div><div class="kicker">QWEN4 / 35B-A3B</div><h1>Quant comparison</h1><p id="stamp"></p></div>
+  <div class="controls"><small>High reasoning · AIME × 3 · Other tasks × 1</small>
+  <label id="picker">Benchmark<select id="suite"></select></label></div>
+</header>
+<nav class="choices" id="tabs" aria-label="Benchmarks"></nav>
+<section class="plot">
+  <div class="row"><h2>Accuracy vs. thinking</h2><p id="coverage"></p></div>
+  <p id="guide">Higher accuracy and fewer tokens put a quant closer to the top left.</p>
+  <div id="chart" class="chart" aria-label="Accuracy by average thinking tokens"></div>
+  <p id="axis" class="center">Mean thinking tokens per response</p>
+  <p id="readout"></p>
+</section>
+<section>
+  <div class="row"><h2>Rankings</h2><label>Sort by<select id="sort">
+  <option value="acc">Highest accuracy</option><option value="mean">Least thinking</option>
+  <option value="median">Lowest median</option><option value="cost">Least thinking per correct</option>
+  </select></label></div>
+  <div class="scroll"><table id="ranking"></table></div>
+  <p id="hint"></p>
+</section>
+<section id="published" hidden>
+  <h2>Published scores for context</h2>
+  <div class="scroll"><table id="baseline"></table></div>
+  <p>Local scores use high reasoning and can differ in sample and prompt from published results. AIME counts all three attempts per question. LCB includes only medium and hard problems. Gaps are local accuracy minus the published score in percentage points. Swift uses its own BF16 baseline.
+  Missing scores have no matching reference in this suite.
+  <a href="https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B">Swift</a> ·
+  <a href="https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF">ISTA</a></p>
+</section>
+<section>
+  <div class="row"><h2>Paired comparison</h2>
+    <div class="controls"><select id="a" aria-label="First quant"></select><small>vs.</small><select id="b" aria-label="Second quant"></select></div>
+  </div>
+  <p id="pairText"></p>
+  <div id="paired" hidden><div class="scroll"><table id="pairTable"></table></div><p id="pairNote"></p></div>
+</section>
+<section id="review">
+  <div class="row"><h2>Answers <small id="count"></small></h2>
+  <div class="controls"><select id="model" aria-label="Review quant"></select>
+  <select id="filter" aria-label="Answer filter"></select></div></div>
+  <div id="answers"></div><button id="more" hidden>Show more</button>
+</section>
+<details id="methods"><summary>How to read the numbers</summary>
+<p>Accuracy counts all scored responses, including capped ones. Thinking per correct divides all thinking tokens, including misses, by correct responses. Answer tokens include all non-reasoning output, including tool calls.</p>
+<p>Single-pass accuracy uses 95% Wilson intervals. With repeated attempts and for paired gaps, the 95% interval uses 2,000 bootstrap draws, keeping attempts at the same question together. Bootstrap intervals are hidden below five questions or when all question scores are identical. Partial runs can be unrepresentative.</p>
+<p>A possible loop means at least 1,024 characters and 35% of one reasoning message repeat earlier 64-character spans after normalizing whitespace and case. This heuristic can flag legitimate repetition. It never changes the grade.</p>
+<p>The HTML includes saved final answers and tool calls. Full reasoning remains in the local results database.</p>
+</details>
+<script id="data" type="application/json"><!--DATA--></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("data").textContent);
+const colors = ["#66e0c0","#72bdfa","#f2ba70","#c6a5fa","#f49eaa","#d5dc8c"];
+const fmt = n => Number.isFinite(n) ? Math.round(n).toLocaleString("en-US") : "·";
+const pct = n => Number.isFinite(n) ? n.toFixed(2)+"%" : "·";
+const diff = n => Number.isFinite(n) ? (n>0?"+":"")+n.toFixed(2)+" pp" : "·";
+const sum = xs => xs.reduce((a,b)=>a+b,0);
+function options(id, items, preferred=$(id).value){
+  const select=$(id);
+  select.replaceChildren(...items.map(([value,label])=>new Option(label,value)));
+  if(items.some(([v])=>v===preferred)) select.value=preferred;
+}
+function el(tag,text,cls){
+  const node=document.createElement(tag);
+  node.textContent=text;
+  if(cls) node.className=cls;
+  return node;
+}
+function table(id,headers,rows){
+  const t=$(id); t.replaceChildren();
+  const head=t.createTHead().insertRow();
+  for(const h of headers) head.append(el("th",h));
+  const body=t.createTBody();
+  for(const cells of rows){
+    const row=body.insertRow();
+    for(const cell of cells) row.insertCell().append(cell);
+  }
+}
+function interval(rows, paired=false){
+  const groups=new Map();
+  for(const {q,ok} of rows){
+    const group=groups.get(q)||[0,0];
+    group[0]+=ok; group[1]++; groups.set(q,group);
+  }
+  const n=groups.size, entries=[...groups.values()];
+  if(!paired && n===rows.length && n){
+    const p=sum(rows.map(r=>r.ok))/n,z=1.96,d=1+z*z/n;
+    const mid=(p+z*z/(2*n))/d, half=z*Math.sqrt((p*(1-p)+z*z/(4*n))/n)/d;
+    return [Math.max(0,mid-half),Math.min(1,mid+half)];
+  }
+  if(n<5 || new Set(entries.map(([a,b])=>a/b)).size<2) return null;
+  let state=9060;
+  const draws=[];
+  for(let i=0;i<2000;i++){
+    let hits=0,total=0;
+    for(let j=0;j<n;j++){
+      state=(Math.imul(state,1664525)+1013904223)>>>0;
+      const [a,b]=entries[Math.floor(n*state/4294967296)];
+      hits+=a; total+=b;
+    }
+    draws.push(hits/total);
+  }
+  draws.sort((a,b)=>a-b);
+  return [draws[49],draws[1949]];
+}
+function stats(rows){
+  const n=rows.length, ok=sum(rows.map(r=>r.ok));
+  const tokens=rows.map(r=>r.think).sort((a,b)=>a-b), total=sum(tokens);
+  return {n,ok,acc:100*ok/n,mean:total/n,median:(tokens[Math.floor(n/2)]+tokens[Math.floor((n-1)/2)])/2,
+    answer:sum(rows.map(r=>r.answer))/n,cost:ok?total/ok:Infinity,
+    caps:rows.filter(r=>r.cap).length,loops:rows.filter(r=>r.loop).length,ci:interval(rows)};
+}
+function ciText(ci){return ci ? ci.map(v=>(100*v).toFixed(1)).join(" to ")+"%" : "·"}
+let suite, rankings, pairs, names;
+function setupSuites(){
+  const list=Object.entries(data.suites);
+  const counts=list.map(([,v])=>sum(Object.values(v.models).map(m=>m.samples.length)));
+  const choices=list.map(([s],i)=>[s,s+" ("+counts[i]+")"]);
+  options("suite",choices,choices[counts.findIndex(n=>n>0)]?.[0]);
+  $("tabs").replaceChildren();
+  for(const [i,[s]] of list.entries()){
+    const button=el("button",s);
+    button.title=fmt(counts[i])+" saved responses";
+    button.onclick=()=>{$("suite").value=s; changeSuite()};
+    $("tabs").append(button);
+  }
+  changeSuite();
+}
+function changeSuite(){
+  suite=data.suites[$("suite").value];
+  for(const button of $("tabs").children) button.setAttribute("aria-pressed",button.textContent===$("suite").value);
+  names=Object.keys(suite.models);
+  rankings=names.map((name,i)=>({name,color:colors[i],...suite.models[name],...stats(suite.models[name].samples)}));
+  const scored=rankings.filter(r=>r.n);
+  const selected=scored.map(r=>[r.name,r.name]);
+  options("model",selected);
+  options("a",selected.length>1?selected:names.map(n=>[n,n]));
+  $("a").parentElement.hidden=scored.length<2;
+  $("published").hidden=!rankings.some(r=>r.base!=null || r.quant!=null);
+  $("review").hidden=!scored.length;
+  $("ranking").closest("section").hidden=!scored.length;
+  $("paired").closest("section").hidden=!scored.length;
+  $("coverage").textContent=scored.length+" / "+names.length+" quants scored · "+fmt(sum(rankings.map(r=>r.n)))+" / "+fmt(sum(rankings.map(r=>r.target)))+" responses";
+  $("hint").textContent=!scored.length?"":(rankings.some(r=>r.n<r.target)?"Partial results. Coverage can differ between quants. ":"")+"Token columns show averages unless marked median. Select a quant to review its answers.";
+  if(!$("published").hidden){
+    table("baseline",["Quant","Output limit","Local","BF16","Gap to BF16","Published quant","Gap to quant"],
+      rankings.map(r=>[r.name,fmt(r.limit),pct(r.acc),pct(r.base),diff(r.base==null?NaN:r.acc-r.base),pct(r.quant),diff(r.quant==null?NaN:r.acc-r.quant)]));
+  }
+  draw(scored); rank(); changeA();
+}
+function inspect(name){
+  $("model").value=name; $("filter").value="all"; review();
+  $("review").scrollIntoView({block:"start"});
+}
+function draw(scored){
+  const chart=$("chart"); chart.replaceChildren();
+  chart.hidden=$("guide").hidden=$("axis").hidden=!scored.length;
+  $("readout").textContent="No saved responses for this benchmark yet.";
+  if(!scored.length) return;
+  const max=Math.max(...scored.map(r=>r.mean),1);
+  const unit=10**Math.floor(Math.log10(max/4));
+  const step=Math.ceil(max*1.08/4/unit)*unit;
+  for(let i=0;i<=4;i++){
+    const grid=el("div","","grid"); grid.style.bottom=i*25+"%";
+    grid.append(el("span",i*25+"%"));
+    const x=el("span",fmt(i*step),"xtick"); x.style.left=i*25+"%";
+    chart.append(grid,x);
+  }
+  for(const r of scored){
+    const point=el("button","","point");
+    point.style.setProperty("--color",r.color);
+    point.style.left=r.mean/(step*4)*100+"%"; point.style.bottom=r.acc+"%";
+    point.title=r.name+"  ·  "+pct(r.acc)+" accuracy  ·  "+fmt(r.mean)+" thinking  ·  "+fmt(r.answer)+" answer";
+    point.setAttribute("aria-label",point.title);
+    point.onfocus=point.onmouseenter=()=>{$("readout").textContent=point.title};
+    r.point=point;
+    point.onclick=()=>inspect(r.name);
+    chart.append(point);
+  }
+  chart.querySelector(".point").onfocus();
+}
+function chartHighlight(point){
+  for(const p of $("chart").querySelectorAll(".point")) p.style.zIndex=p===point?1:0;
+}
+function rank(){
+  const by=$("sort").value;
+  const rows=rankings.filter(r=>r.n).sort((a,b)=>by==="acc"?b.acc-a.acc:a[by]-b[by]);
+  table("ranking",["Quant","Correct","Accuracy","95% CI","Thinking","Median","Answer","Think / correct","Caps","Loops"],
+    rows.map(r=>{
+      const link=el("button",r.name), dot=el("span","","dot");
+      dot.style.setProperty("--color",r.color); link.prepend(dot); link.onclick=()=>inspect(r.name);
+      link.onfocus=link.onmouseenter=()=>{r.point.onfocus();chartHighlight(r.point)};
+      return [link,r.ok+" / "+r.n,el("strong",pct(r.acc)),ciText(r.ci),fmt(r.mean),fmt(r.median),fmt(r.answer),fmt(r.cost),fmt(r.caps),fmt(r.loops)];
+    }));
+}
+function changeA(){
+  const scored=rankings.filter(r=>r.n);
+  options("b",scored.filter(r=>r.name!==$("a").value).map(r=>[r.name,r.name]));
+
+  changePair();
+}
+function changePair(){
+  const a=$("a").value,b=$("b").value;
+  const key=r=>r.q+"."+r.trial;
+  const right=new Map((suite.models[b]?.samples||[]).map(r=>[key(r),r]));
+  pairs=suite.models[a].samples.filter(r=>right.has(key(r))).map(r=>[r,right.get(key(r))]);
+  $("paired").hidden=!pairs.length;
+  $("pairText").textContent=b?"No matching questions yet.":"Waiting for a second quant to answer the same questions.";
+  const filters=[["all","All answers"],["fail","Failed"],["loop","Possible loops"],["cap","Capped"]];
+  if(pairs.length){
+    const gaps=pairs.map(([x,y])=>({q:x.q,ok:x.ok-y.ok}));
+    const gap=sum(gaps.map(v=>v.ok))*100/gaps.length;
+    const ci=interval(gaps,true);
+    const wins=gaps.filter(v=>v.ok>0).length, losses=gaps.filter(v=>v.ok<0).length;
+    $("pairText").textContent=a+" minus "+b+"   "+diff(gap)+(ci?"   (95% CI "+ci.map(n=>(n*100).toFixed(1)).join(" to ")+" pp)":"   (95% CI unavailable)")+
+      " · "+wins+" wins, "+losses+" losses, "+(pairs.length-wins-losses)+" ties";
+    table("pairTable",["Quant","Matched responses","Accuracy","Mean thinking","Median thinking","Mean answer","Think / correct","Caps"],
+      [a,b].map((name,i)=>{
+        const r=stats(pairs.map(pair=>pair[i]));
+        return [name,fmt(r.n),pct(r.acc),fmt(r.mean),fmt(r.median),fmt(r.answer),fmt(r.cost),fmt(r.caps)];
+      }));
+    $("pairNote").textContent="Matched "+gaps.length+" responses by question and pass across "+new Set(gaps.map(r=>r.q)).size+" questions.";
+    filters.push(["matched","Both quants"],["split","Different grades"],["left",a+" only correct"],["right",b+" only correct"]);
+  }
+  options("filter",filters);
+  review();
+}
+let visible, offset;
+function review(){
+  const m=$("model").value, f=$("filter").value;
+  const paired=["matched","split","left","right"].includes(f);
+  $("model").hidden=paired;
+  if(!m) return;
+  visible=paired ? pairs.filter(([a,b])=>f==="matched" || (f==="split"?a.ok!==b.ok:f==="left"?a.ok>b.ok:b.ok>a.ok)) :
+    suite.models[m].samples.filter(r=>f==="all" || (f==="fail"?!r.ok:r[f])).map(r=>[r]);
+  $("count").textContent=fmt(visible.length);
+  $("answers").replaceChildren();
+  if(!visible.length) $("answers").append(el("p","No answers match this filter."));
+  offset=0; more();
+}
+function more(){
+  const names=[$("a").value,$("b").value];
+  for(const rows of visible.slice(offset,offset+25)){
+    const row=rows[0], detail=el("details",""), summary=el("summary","");
+    summary.append(el("strong","#"+row.q+($("suite").value==="AIME"?" · Pass "+row.trial:"")));
+    rows.forEach((r,i)=>{
+      summary.append(el("span",(rows.length>1?names[i]+" ":"")+(r.ok?"Pass":"Fail"),r.ok?"good":"warn"),
+        el("span",fmt(r.think)+" thinking / "+fmt(r.answer)+" answer"));
+      if(r.cap || r.loop) summary.append(el("span",[r.cap?"Capped":"",r.loop?"Possible loop":""].join(" "),"warn"));
+    });
+    detail.append(summary);
+    detail.ontoggle=()=>{
+      if(!detail.open || detail.childElementCount>1) return;
+      detail.append(el("p","Question "+(row.id??"")+(row.seed!=null?" · Seed "+row.seed:"")),el("pre",suite.prompts[row.q]));
+      rows.forEach((r,i)=>{
+        const block=el("div","","answer");
+        block.append(el("strong",rows.length>1?names[i]:$("model").value),el("pre",r.text||"[No final answer]"),
+          el("p","Grader · "+JSON.stringify(r.detail)));
+        detail.append(block);
+      });
+    };
+    $("answers").append(detail);
+  }
+  offset+=25; $("more").hidden=offset>=visible.length;
+}
+$("stamp").textContent="Run "+data.run+"  ·  "+data.date;
+$("suite").onchange=changeSuite;
+$("sort").onchange=rank;
+$("a").onchange=changeA;
+$("b").onchange=changePair;
+$("model").onchange=$("filter").onchange=review;
+$("more").onclick=more;
+setupSuites();
+</script>
+</html>
