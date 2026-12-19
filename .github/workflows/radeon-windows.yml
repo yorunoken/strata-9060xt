@@ -45,10 +45,24 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build this checkout's Qwen4 engine and AMD runtime
-        shell: cmd
+        shell: pwsh
         run: |
-          python -m venv .rocm-win || exit /b 1
-          call terminal\tools\hip\build_windows.bat || exit /b 1
+          python -m venv .rocm-win
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & .\terminal\tools\hip\build_windows.bat 2>&1 |
+            Tee-Object -FilePath build.log |
+            Where-Object { $_ -match '^(\[\d+/\d+\]|Installing ROCm|-- Strata:|Done:|FAILED:|ninja:)|\berror\b' }
+          if ($LASTEXITCODE) {
+            Get-Content build.log -Tail 50
+            exit $LASTEXITCODE
+          }
+      - name: Save full compiler output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.card }}
+          path: build.log
+          retention-days: 7
       - name: Bundle Python, model preparation tools and chat
         run: |
           Remove-Item dist/strata-windows-x64-hip.zip
