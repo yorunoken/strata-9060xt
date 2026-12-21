@@ -63,6 +63,10 @@ bool fused_swiglu_q81_enabled();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 /// Whether the wide-window (T>=9) fused Q8_0 INT8-TC shared expert path is enabled on the active device.
 bool shared_expert_w64_tc_enabled();
+#if !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+/// Minimum token count at which sh_w64_tc activates (0 when disabled, 24 for mode 1, 9 for mode >= 2).
+int shared_expert_w64_tc_min_tok();
+#endif
 #endif
 
 /// Optional native GGUF projections. Each supported type with nonnull data

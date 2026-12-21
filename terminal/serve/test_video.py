@@ -225,6 +225,7 @@ def _stub_service(tmpdir: Path, max_context: int = 4096):
     svc.ling32 = False
     svc.fit_max_tokens = True
     svc.reply_streams = []
+    svc.recent_reasoning = {}
     svc.last_image_at = 0.0
     svc._vision_up = lambda: None
     svc._drop_hy4_images = lambda x: None

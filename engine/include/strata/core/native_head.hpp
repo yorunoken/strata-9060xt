@@ -45,6 +45,8 @@ public:
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
     /// rx9060, STRATA_HEAD_SCREEN: the coarse copy that finds the rows worth computing (head_screen.hpp; nullptr: off).
     strata::kernels::HeadScreen* screen() const { return screen_; }
+    /// Monotonic generation incremented each time `bitplane_` is allocated or destroyed; lets callers invalidate captured graphs.
+    uint64_t bitplane_gen() const { return bitplane_gen_; }
     /// 50/50 P2P output head split across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
     bool is_split() const { return peer_weights_ != nullptr; }
     int peer_device() const { return peer_device_; }
@@ -71,6 +73,7 @@ private:
     strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
 #endif  // STRATA_RTX30_CUDA
     strata::kernels::HeadScreen* screen_ = nullptr;
+    mutable uint64_t bitplane_gen_ = 0;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
