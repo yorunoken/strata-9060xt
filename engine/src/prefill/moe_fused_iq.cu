@@ -3787,8 +3787,10 @@ void experts_native_kqp(const DevInfo& d, const KqpStageCaps& caps, const Batch&
 #if defined(__HIPCC__)
 bool iq_down_pair_requested(int gu, int down) {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_IQD"); return v && std::strcmp(v, "1") == 0; }();
+    const bool kq_gate = gu == T_Q3_K || gu == T_Q4_K;   // GSQ Q4_K_S: 7 of its 40 layers. Not Q2_K: its gate/up is wrong here (UD_PARITY b_rel_rms 3.7 on layer 0)
     return kIqDownGeo && on && ((iq_gate_type(gu) && is_iq2_or_iq3(down)) ||
-                                (gu == T_IQ3_S && down == T_IQ4_XS) || (gu == T_IQ4_XS && down == T_Q4_K));
+                                ((gu == T_IQ3_S || gu == T_IQ4_XS || kq_gate) && down == T_IQ4_XS) ||
+                                ((gu == T_IQ4_XS || kq_gate) && down == T_Q4_K));
 }
 #endif
 
@@ -3921,6 +3923,9 @@ bool native_supported(int gu_type, int d_type) {
             if (kqp_stage_caps(d, gu_type, d_type).ok()) return true;
         }
     }
+#endif
+#if defined(__HIPCC__)
+    if (iq_down_pair_requested(gu_type, d_type)) return dev_info().ok && dev_info().w12;
 #endif
     bool covered = gu_covered(gu_type);
 #if !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD)
@@ -4055,10 +4060,6 @@ bool native_supported(int gu_type, int d_type) {
     if (gu_type == T_Q2_0 && d_type != T_Q2_0) return false;   // the opt-in (STRATA_PF_FUSED=1 as well) takes the Q2_0 / Q2_0 pair only
 #endif
 #if defined(__HIPCC__)
-    if (iq_down_pair_requested(gu_type, d_type)) {
-        const DevInfo& d = dev_info();
-        return d.ok && d.w12;
-    }
     // The trellis pairs on gfx12 (opt-in STRATA_PF_FUSED_TQ=1; gu_covered checked it above) and on gfx1151 (tq_hip_pair): Gyro-S's TQK6 / TQK7 and Gyro-M's TQ2_T / TQ2_T only, with
     // CUDA's geometry rule (whole 128-value blocks along both K; a folded down's FP32 H row inside the row's own n_embd-float output row).  Any other
     // pairing with a trellis format: MMQ.
@@ -4332,7 +4333,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #else
     constexpr bool down_pair = false;   // HIP checks the IQ down pair in d_covered_on.
 #endif
-    const bool gu_ok = gu_covered(g.gu_type) &&
+    const bool gu_ok = (gu_covered(g.gu_type)
+#if defined(__HIPCC__)
+                        || (d.w12 && iq_down_pair_requested(g.gu_type, g.d_type))
+#endif
+                       ) &&
                        (!iq_down_format(g.d_type) || strata::prefill::fused_tile::default_gate_format(g.gu_type)
 #if defined(__HIPCC__)
                         || (d.w12 && r9700_fused_moe_on()) || (d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())

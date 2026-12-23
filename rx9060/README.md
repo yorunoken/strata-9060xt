@@ -85,18 +85,18 @@ Wait for both files to show **OK**. If a download stops early, run the same bloc
 
 ## 4. Start chatting
 
-Run the command for your card from the `strata-9060xt` folder. This is the only step you need to repeat next time.
+Run the command for your card from the `strata-9060xt` folder. This is the only step you need to repeat next time. `--iq3xxs` selects the model from step 3; without it the launcher looks for Swift Q4_K_S.
 
 **RX 7800 XT** (experimental). This starts with a 64K context and skips the tuning file made for the RX 9060 XT.
 
 ```sh
-STRATA_HIPBLASLT_TUNING="" VISION=0 CTX=65536 rx9060/run-qwen4-strata.sh
+STRATA_HIPBLASLT_TUNING="" VISION=0 CTX=65536 rx9060/run-qwen4-strata.sh --iq3xxs
 ```
 
 **RX 9060 XT**
 
 ```sh
-VISION=0 rx9060/run-qwen4-strata.sh
+VISION=0 rx9060/run-qwen4-strata.sh --iq3xxs
 ```
 
 When the terminal prints `ready:`, open [the chat](http://127.0.0.1:8080) in your browser and send a message. Keep the terminal open while you chat. Press **Ctrl+C** in that terminal to stop Strata.
@@ -157,16 +157,18 @@ An earlier source build (rx9060.17) served both text and an image through this A
 
 Set `PORT=8081` if 8080 is occupied. Set `CTX=262144` for a smaller context than the default 524,288 tokens. The launcher finds ISTA’s table in `MODEL_DIR` or its `ngram/` subfolder, preferring BF16 when both formats are present. It also recognizes the standard Swift IQ3_XXS second-shard filename. Set `PLE=/path/to/table.gguf` to select a particular file. The launcher uses a systemd user scope to avoid swap when available. `NOSWAP=0` skips that step.
 
+By default, `qwen4` loads experts into VRAM and system RAM. It borrows GPU cache slots to process prompts in 8,192-token chunks. Before serving, it checks that RAM holds the experts outside VRAM and a copy of every borrowed slot. If that check fails, free RAM or try `qwen4 --prefill 4096`. The n-gram table still uses direct disk reads. Passing `--mmap-experts` alone restores the previous file-backed mode. The launcher keeps 800 MiB of VRAM free (`HEADROOM=N` changes it). It also adds the VRAM the desktop holds at start.
+
 Source builds keep the conversation cache in RAM by default. To reuse a chat after a restart, add `--chat-cache-dir /mnt/data/strata-chat-cache` to the end of your command from step 4. Replace the example path with a dedicated folder on the drive where you want Strata to write snapshots.
 
 Use the same directory on the next launch. Switching chats and stopping the server can both write snapshots. The pinned local installation uses its configured HDD by default. Set `CHAT_CACHE_DIR=` to use RAM only.
 
 The pinned launcher skips a full snapshot when a text follow-up rewinds up to 512 tokens of the same conversation. Returning to that branch may require reading its short tail again. Use `qwen4 --conversation-cache-rewind-keep 0` to restore the previous behavior.
 
-On the pinned installation, plain `qwen4` uses Swift IQ3_XXS on rx39 and defaults to high reasoning. Use `--iq3s` for Swift IQ3_S. Saved chats for rx39 use a separate `rx39/` directory. Run `STRATA_PF_FUSE_COMBINE_WRITE=0 qwen4` to use rx32 and its cache.
+On the pinned installation, plain `qwen4` uses Swift Q4_K_S on rx71 (upstream v0.2.38) and defaults to high reasoning. Use `--iq3xxs` for Swift IQ3_XXS and `--iq3s` for Swift IQ3_S. `--ista` selects ISTA’s original Q4_K_S. To install a quant, use the commands from step 3 with its first file, `trunk40-SWIFT-<QUANT>.gguf` and the pack folder `qwen4-35b-a3b-swift-<quant>`. Swift Q4_K_S came from [this revision](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF/tree/1f20032ba72973b5c9d87926d2de50c83b406dd4). Saved chats for rx66 use a separate `rx66/` directory. Run `QWEN4_ENGINE=rx70 qwen4`, `QWEN4_ENGINE=rx65 qwen4` or `QWEN4_ENGINE=rx39 qwen4` to go back to that engine and its cache, or `STRATA_PF_FUSE_COMBINE_WRITE=0 qwen4` for rx32.
 
 `qwen4 --abliterated` and `qwen4 --uncensored` both select Huihui Swift GSQ-RCO IQ3_XXS. Add `--iq3s` for IQ3_S. These presets use xhigh reasoning and keep separate chat settings and caches. They require `trunk40-HUIHUI-<QUANT>.gguf` and the matching `qwen4-35b-a3b-huihui-<quant>` pack. To use different weights, set `TRUNK` and `PACK` to the matching files. Keep tool approvals on when working with untrusted content.
 
-Stop the server and run `qwen4 --clean-cache` to delete saved conversation snapshots and exit. If you set a custom directory or chose another quant, pass the same options when cleaning, for example `qwen4 --iq3s --clean-cache --chat-cache-dir /mnt/data/strata-chat-cache`. Each variant and quant has its own cache. Cleanup covers rx32, rx38 and rx39, refuses an active cache, and leaves client chat history and model files alone.
+Stop the server and run `qwen4 --clean-cache` to delete saved conversation snapshots and exit. If you set a custom directory or chose another quant, pass the same options when cleaning, for example `qwen4 --iq3s --clean-cache --chat-cache-dir /mnt/data/strata-chat-cache`. Each variant and quant has its own cache. Cleanup covers every engine's folder, refuses an active cache, and leaves client chat history and model files alone.
 
 </details>

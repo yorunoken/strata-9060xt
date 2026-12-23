@@ -22,7 +22,7 @@ trap stop EXIT
     if [[ ${SBENCH_EXCLUSIVE:-0} == 1 ]] && ps -eo ppid=,pgid=,comm= | awk -v g="$pg" '$1 != g && $2 != g && $3 ~ /^strata/ {found=1} END {exit !found}'; then
       echo "another engine started" | tee "$out/TRIP"; kill -TERM -- -"$pg"; break
     fi
-    if [ "$a" -lt 4096 ]; then echo "RAM guard: ${a} MiB" | tee "$out/TRIP"; kill -TERM -- -"$pg"; fi
+    if [ "$a" -lt "${RAM_GUARD_MIB:-4096}" ]; then echo "RAM guard: ${a} MiB" | tee "$out/TRIP"; kill -TERM -- -"$pg"; fi
     if [ $(( 16304 - v )) -lt "${VRAM_GUARD_MIB:-400}" ]; then echo "VRAM guard: ${v} MiB used" | tee "$out/TRIP"; kill -TERM -- -"$pg"; fi
     sleep 2; done ) &
 t0=$(date +%s)

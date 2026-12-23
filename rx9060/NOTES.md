@@ -311,10 +311,15 @@ STRATA_WAVE_PAD on the verify's 256-thread MoE gate-up and down at 1 / 2 tokens 
 STRATA_GDN_FOLD=1 (batch 120: bitwise, but the fold step's state write costs the verify window +0.5..0.75 ms while the draft
 gains only -0.4; chat +0.24 ms a window, stories equal) and a GDN norm split in any form (batch 119: the split step is only
 0.3-0.6 us under the fused one, the step is its token chain).
+Dead ends of 2026-12-23: --prefill 16384 with resident experts (107k cold -6%, every rewind +2 s, 2.3 GiB more RAM; section "Speed scan of the code and the saved runs").
+Dead ends of 2026-12-23 night, Q4_K_S (last section): AVX-512 CPU experts, draft depth 4-5 with a tau stop, agent-scope fences, STRATA_EXCHANGE_ROTATE=1 (0.5 GiB more locked RAM for ~0.05 ms a window),
+STRATA_PIN_GUARD=2 (stalls in the first tool results), STRATA_PREFILL_CPU_SHARE_MAX=1024, the CPU share without the page lock (slower from 1,200 tokens), a Q2_K gate/up on `native_w11_kernel` (wrong: no minimums).
 Dead ends of 2026-12-10 night (batches 123-126, section "Quality and speed against stock, for the publish"): KL of a
 continuation after a long prompt as a quality gate (every prompt-path change lands at ~0.01, PA_FAST included: judge by
 paired PPL, rx9060/qqpaired.py); a speed A/B right after many engine starts (swap churn: stock paused 0.3-3 s a request,
 batch 124 thrown out); a 4-min settle wait with 12 GB in swap (never settles; 1 min cap in batch126.sh).
+Q4_K_S (12-23): --adapt-decay 0.95 --adapt-swaps 96 (fewer misses, the GPU pays the same back in copies; one arm), and
+swap victims from other layers of the same expert layout (replay only, not written: same trade).
 Not worth trying (12-10 afternoon, judged from the traces, no GPU): more blocks for the MoE combine (lever 8: it waits
 on the host's flag and mapped reads); the shared-expert down (lever 9: already padded, 1,025 x 128, at a short kernel's
 fixed cost); dropping route_hits_publish's fences (lever 7: they order the host's view of the ids, <= 0.1 ms).
@@ -2973,3 +2978,413 @@ flat experts, head screening and fused combine/write. Measure the two phases sep
   before testing two or four waves per block in `mmvq_flat_kernel` with head screening enabled.
 - **Skip the existing dense INT8 path.** Batch 68 already measured it at 1.7–2.7× slower than tuned hipBLASLt.
   At 16,384 tokens QKV took 8.3 ms in FP16 versus 13.6–17.7 ms in INT8. Revisit only with a faster tile.
+
+## Corrupted replies: the VRAM reserve, not rx39 (2026-12-23)
+
+"Non-finite logits" on fresh prompts, `--mmap-experts --prefill 32768`, Swift IQ3_XXS, cold 20-30k-token prompts, same seed:
+
+| engine | reserve | requests | non-finite events | driver pauses | decode t/s |
+|---|---|---:|---:|---:|---:|
+| rx39 | 800 | 8 | 2 | 4 | 107.4 |
+| rx32 | 800 | 5 | 2 | 2 | 103.5 |
+| rx32 | 800 | 5 | 2 | 3 | 101.0 |
+| rx32 | 800 | 5 | 2 | 2 | 107.6 |
+| rx32 | 800 | 2 | 0 | 1 | 82.2 |
+| rx32 | 800 + desktop (1730) | 5 | 0 | 0 | 120.2 |
+| rx32 | 800 + desktop (1730) | 5 | 0 | 0 | 123.9 |
+| rx39 | 800 + desktop (1885) | 5 | 0 | 0 | 121.6 |
+
+- Cause: on 12-21 the launcher's reserve went from HEADROOM + desktop to a flat 800. ROCm's free figure leaves out the desktop's
+  VRAM, so the cache overfilled the card (lowest free 233 MiB) and the driver evicted VRAM mid-prompt.
+- Resident experts with the GPU picture reader (the default) hold back 2048 MiB in the engine whatever the reserve says, so 800 is
+  harmless there. With `VISION_GPU=0` it is not: 131 MiB free, a 21.5 s driver pause, 289 t/s prefill.
+- Launcher (rx39 and older; rx64 always adds the desktop, see the next section): flat HEADROOM only for resident + GPU pictures, HEADROOM + desktop for the rest. Live with its own defaults: mmap 5,
+  Swift 5, `--q4s` 4, `VISION_GPU=0` 3 prompts, 0 non-finite, 0 pauses, lowest free 823-1109 MiB.
+- **Do not go back to rx32 for this:** rx32 fails the same way. The logged rx39 failures of 12-16, 12-18 and 12-21 had ~3000 MiB
+  reserved, each with a driver pause during or just before it. Logged incidents at the old reserve: rx39 3 in 455 requests, rx32 0 in
+  897, so rx39 being more sensitive is not ruled out.
+- Open: why an eviction corrupts results (engine, ROCm or kernel) is not known. A desktop that grows after the start can still cause one.
+- `HSA_USERPTR_FOR_PAGED_MEM=` (ROCm's default) at reserve 800 was worse: 7 events in 5 requests.
+
+`pack-chimachima.py` wrote dense tensors as Q4_K-Q8_0 plus `.tail` tensors, which the Nano engine has no reader for. It writes BF16
+again; its dense section has the same SHA-256 as the working Chimachima.strata. Chimachima-K.strata came from the broken version.
+
+## v0.2.38 on this card (2026-12-23)
+
+The merged tree (upstream v0.2.38, engine 0.1.90) as `build-q4opt/strata.rx64` (kForkRev rx9060.64), in the launcher (as rx65 since the same evening, see "Pictures on the GPU again"). The way back:
+`QWEN4_ENGINE=rx39 qwen4`. Bench: `runs/qw-rx62/bench.py`, one fresh launcher a run, Swift IQ3_XXS, resident experts, fixed expert cache
+without swaps, greedy, thinking off, desktop open.
+
+Fixed cache (7,763 slots), two runs each, alternating (rx62 = the merge as shipped, earlier the same day):
+
+| engine | short chat t/s | 18.6k prompt | decode at 18.6k | 107k prompt | decode at 107k | ms a window |
+|---|---:|---:|---:|---:|---:|---:|
+| rx39 | 159.4 / 159.3 | 4,025 / 3,907 | 136.8 / 135.9 | 3,970 / 3,934 | 123.3 / 122.5 | 15.79 / 15.85 |
+| rx62 as shipped | 137.7 / 137.7 | 3,763 / 3,833 | 123.6 / 123.6 | 3,211 / 3,196 | 112.3 / 112.3 | 17.94 / 17.94 |
+| rx64, launcher | 163.9 / 163.9 | 3,983 / 4,084 | 141.3 / 142.1 | 3,999 / 4,043 | 124.5 / 126.7 | 15.40 / 15.31 |
+
+rx64 and rx39 give the same 12 replies bit for bit (short, 18.6k and 107k). The launcher's own cache sizing, back to back (replies differ
+from start to start there, because the cache size does):
+
+| | short chat t/s | 18.6k prompt | decode at 18.6k | slots | lowest free VRAM |
+|---|---:|---:|---:|---:|---:|
+| Swift IQ3_XXS, rx39 | 141.3 | 3,865 | 134.9 | 8,209 | 743 MiB |
+| Swift IQ3_XXS, rx64 | 150.2 | 3,982 | 147.4 | 8,235 | 698 MiB |
+| Q4_K_S, rx39 | 119.2 | 2,716 | 112.6 | 5,529 | 811 MiB |
+| Q4_K_S, rx64 (two runs) | 126.9 / 107.0 | 2,826 / 2,819 | 109.7 / 116.8 | 5,594 / 5,479 | 696 / 378 MiB |
+
+Q4_K_S is within noise on decode (19.37 / 20.06 ms a window against 20.61). With 4,494 slots on both, its short replies are identical. Its long
+prompts are not comparable bit for bit: rx39 reads 2 of 40 layers on int8 kernels, rx64 those in FP16. Q4_K_S at 107k: 2,941 t/s prompt,
+86 t/s decode, before the layer-major fix below; free RAM fell to 2.1 GB.
+Also checked on rx64: a saved chat after a restart (18,638 of 18,659 tokens reused, 0.37 s), pictures 7/7, `--clean-cache`, `--iq3s`, `--uncensored`.
+Every run: 0 non-finite. Driver pauses: a few of 0.1-0.8 s, on both engines, mostly Q4_K_S (RAM is short there).
+
+- **As shipped it is slower here.** The gfx12 default groups cost 13% on short chats. Without them three things still differed from rx39:
+  - `STRATA_Q4_ARCH=1` now also turns on the LSA block selector past 65,536 tokens: +5.2 s on a 107k prompt (`qsa select` 2,485 -> 7,710 ms).
+    `STRATA_QSA_LSA_SCAN=0`.
+  - One expert layer moved from the FP16 path to int8 kernels, a precision change. `STRATA_EXPERT_I8=0`.
+  - The HIP form of `gr_write_norm_rs_tok_kernel` sums the squares in another order, so the fused combine/write was off in the last bit.
+    This fork's build now always takes `gr_write_norm_rs_exact_tok_kernel<true>` (prefill/kernels.cu).
+- **It no longer holds back 2,048 MiB for the picture reader** (generate.cpp, "Elastic resident mode": resident experts and `--vram-elastic`
+  can resize the cache now). With the launcher's flat 800 the automatic cache left 92 MiB free on the card (`--q4s`, 6,334 slots) and 98
+  MiB (Swift, 9,337 slots). No bad reply in those two runs, but it is the state that gave non-finite logits before. The launcher adds the
+  desktop's VRAM for rx64 in every mode; back to back on Swift that is 8,235 slots / 698 MiB lowest free against rx39's 8,209 / 743.
+- **Upstream's layer-major prompt mode** runs on Q4_K_S and takes ~1,000 MiB more while it reads a prompt (its own margin is 192 MiB; lowest
+  free 206-272 MiB even with the desktop in the reserve). The launcher passes the reserve as `STRATA_PREFILL_LM_MARGIN_MIB`.
+- **A bench with a fixed cache sees neither of these.** Check a new engine with `SLOTS=0`; `runs/qw-rx62/vram.py` splits the VRAM by phase. The
+  desktop moves by 200-400 MiB on its own while it is used (1.3-1.8 GB today).
+- **New, exact, on:** four launch fusions upstream allows only on the R9700, opened for this build by their own switches (`rx9060_r97_part`
+  in core/verify.cpp): `STRATA_R9700_Q4_GDN_FUSE_Q8`, `_QSA_FUSE_GATE`, `_NORM_ROPE`, `_PLE_POST`. ms a window at 0 + 18.6k, controls
+  15.22 / 15.22: the first alone 15.16, the second 15.19, the last two 15.14, all four 14.97 (-1.6%). Replies identical.
+- **Never run the R9700's cooperative kernels here** (`fused_gr_coop_exact_r97_kernel`, `gdn_mixer_coop_r97`; also the spinning code in
+  shared_expert.cu, megakernel_gdn.cu, rdna_gr.cu). Their workgroups wait for each other: the first needs all 1,024 wave slots at once,
+  the second 512. With a desktop on the card a group could wait for a slot forever and hang
+  the GPU (from reading the code, not tried). So do not lift the R9700 card check as a
+  whole: open single kernels that never wait across workgroups.
+- **Do not retry** (measured today):
+  - The gfx12 default groups, or only `PF_PAD` / `Q6_PACKED` / `QSA_LSA_SCAN` of the exact list off (16.38 ms a window against 15.22: draft 2.83 against 1.90).
+  - `STRATA_Q6_PACKED=1`: it takes the place of the screened LM head (`STRATA_HEAD_SCREEN`).
+  - `STRATA_PLE_BATCH=0`: prompts fall to ~2,390 t/s (PLE stage 55 -> 3,150 ms).
+  - The exact one-group-a-token hyper-connection write for prompts: same bits, 705 against 698 ms. Taken out again.
+  - `STRATA_SUFFIX_V2=1`, `STRATA_R9700_Q4_SAM=1` for file edits: 242.4 and 243.0 t/s against 243.5 / 243.2.
+  - `STRATA_GDN_CONVL2=2`, `STRATA_TOPK_REG_MIN_BLOCKS=4096`: prompts 3,951 and 3,889 t/s against 3,973 / 3,949.
+- `STRATA_PA_FAST=1` still makes prompt attention faster (544 against 599 ms), but it is lossy, so it stays opt-in.
+
+## Pictures on the GPU again (2026-12-23, strata.rx65, kForkRev rx9060.65)
+
+Since resident experts became the default, every picture was read on the CPU: the engine refused the server's `VRAM` command ("not with the
+resident low-RAM mode"). Upstream v0.2.38 can lend there, but the merge kept our old refusal in front of its code (generate.cpp, `vram_command`).
+
+- The refusal is gone. Upstream copies the evicted experts to RAM first; here the ones RAM already holds are skipped (the slots the prompt path lends
+  all have a RAM copy, and a picture's 1,664 MiB come out of those), so Q4_K_S needs no extra RAM. The refill reads that RAM copy directly:
+  `blob_parts` returns nothing for it, and upstream's refill would have failed there on Q4_K_S.
+- The same picture turns through the launcher (Swift, desktop open; CPU is rx64, rx39 took the same):
+
+| picture | CPU reader | GPU reader |
+|---|---:|---:|
+| 720p | 5.5 s | 2.9-3.6 s |
+| 1080p | 16.2 s | 4.0-4.3 s |
+| 1440p | 15.8 s | 4.0-4.1 s |
+| 3 x 720p | 15.2 s | 3.8-3.9 s |
+| 1080p from a tool | 17.1 s | 4.2-4.7 s |
+
+- Accuracy, the same 14 pictures with six codes each through both readers (`runs/qw-rx62/readers.py`): 83 of 84 right on both, all 14 answers identical.
+- `STRATA_REFILL_CHECK=1` reads every cached expert back after each shrink and grow: Swift 4 of 4 loans, with adaptive swaps on and off, Q4_K_S 1 of 1 (that run was cut short).
+  All bytes right. It compared the wrong length on Q4_K_S (its
+  experts differ in size), fixed. Chat replies before and after the pictures are identical on Swift (`runs/qw-rx62/picchat.py`).
+- Lowest free VRAM while a picture is read: ~900 MiB on Swift, 611-815 on Q4_K_S.
+- With swaps on, replies differ from one time to the next with or without pictures: a swap changes which experts the CPU computes, and it rounds
+  differently. Compare replies with `--adapt-swaps 0`.
+- End to end on plain `qwen4` (`vislong.py`, ~60k-token chat, 1080p and 360p pictures, codes before and after, a text beside a picture): 18 of 18.
+  Text replies are rx64's bit for bit (short, 18.6k).
+
+## Cleanup: switches that lost or won nothing are gone (2026-12-23, kForkRev rx9060.66)
+
+User: get rid of our changes that make the model slower or bring no benefit, and delete the Mistral Nano and Muse Glimmer edits.
+Everything as it was before, uncommitted work included, is the local branch `backup/before-cleanup-20261223`. One file back:
+`git restore --source=backup/before-cleanup-20261223 -- <path>`.
+
+- **Mistral Nano, Muse Glimmer:** `engine/src/nemochonk`, `engine/src/glimmer` and `terminal/serve/glimmer_kind.py` are upstream v0.2.38's again.
+  Gone with them: `run-mistral5-strata.sh`, `pack-chimachima.py`, `prune-compact.py`, `prune-nano.py`, `ncx_itq_hip.cuh`, `STRATA_NANO_STREAM`. The
+  `~/.local/bin/mistral` and `mistral5` links pointed at the deleted launcher and are deleted too. Models and old binaries were not touched.
+- **Qwen4, removed from the source (do not retry):**
+
+| Switch | Why |
+|---|---|
+| `STRATA_GDN_FOLD`, `STRATA_GDN_COMMIT_BLOCKS` | chat +0.24 ms a window (batch 120); noise (batches 48-49) |
+| `STRATA_MTP_NORM256` | worse in both rounds (batch 48) |
+| `STRATA_MLP_FUSE` | needs `STRATA_TSUM=0`: that costs ~0.37 ms a window, the fusion wins back ~0.1 (batches 50-53) |
+| `STRATA_SIDE_PF`, `_WAVES` | 16.07 ms against 15.74 / 16.15 (2026-12-13) |
+| `STRATA_PF_DENSE_I8`, `_MASK`, `STRATA_PF_DI8_PARITY` | 1.7-2.7x slower (batch 68) |
+| `STRATA_COLD_AHEAD`, `_CHUNKS`, `_LAZY_PARK`, `_LOCK`, `_PRIME`, `_TRIM` | nothing left once `HSA_USERPTR_FOR_PAGED_MEM=0` is set (batches 71-81) |
+| `STRATA_PROMPT_WINDOW_T` | a loss or no gain (batch 90) |
+| `STRATA_LDS_DOWN_IQ2` | v0.2.38 does it by itself. The launcher still sets it for rx39 and older |
+| `STRATA_HOST_KEEP` | **never measured**: off by default, and resident experts already stay in RAM. The one entry here without a number |
+| DFlash2 as the default drafter | Ties the MTP on Q4_K_S (113.7 against 113.1 / 115.1 t/s) and loses 2.4% on IQ3_XXS, now with sampled drafts, a Swift-trained drafter and a width rule. Opt-in only ("DFlash2 with sampled drafts") |
+| DFlash2 drafter as Q4_0 | draft step 2.81 -> 2.24 ms, but accepted less at nearly every confidence: 109.1 against 113.1 t/s |
+
+- Also gone: `batch52.sh` and its two smaller draft vocabularies, `batch119.sh`, `gdnbench.cpp`, `prebench.cpp`, `aqlhook.cpp`, `fused-downs.patch`, `gpuchecks.sh` (needed the deleted strata-rx9060-fast worktree).
+  Other batch scripts stay as records. Some of them set a switch that no longer exists, which now does nothing.
+- Check without the card: the gfx1200 kernels in `strata.rx65` against the new build (`build-rx66`), byte for byte. 5,700 of 5,702 are identical, the
+  27 missing ones belong to the switches above. The two that differ: `gdn_step_commit_kernel<true>` (back to upstream's body; the launcher's
+  batched commit is another kernel, identical) and a ROCm printf helper.
+- Fixed on the way: `verify.cpp` did not compile without the Qwen4 shape (`q4_opt.hpp` was included for that shape only). That build links again.
+- `tools/check` has failures that were there before the cleanup too: 16 tool tests, 8 terminal tests, `arch_defaults_test`, and `test_vision_workdir.py`
+  hangs. New: `test_glimmer_family::test_shape_engine_and_serve_adapters`, upstream's own test of a Windows path, which its code fails on Linux.
+- **On the card, and in the launcher since the same day** (`build-q4opt/strata.rx66`). `QWEN4_ENGINE=rx65 qwen4` goes back. Swift IQ3_XXS, resident experts,
+  greedy, thinking off, `--adapt-swaps 0`, 6,855 slots on both, desktop open (Steam and a browser), arms alternating (`runs/qw-rx62`, d/f/h/q labels):
+
+  | | rx65 | rx66 |
+  |---|---:|---:|
+  | short chat t/s | 151.2 / 153.6 / 150.4 / 152.2 | 150.8 / 153.0 / 122.6 |
+  | 18.6k prompt, decode there | 3,893 / 3,563, 128.5 / 113.5 | 3,910, 125.9 |
+  | 107k prompt, decode there | 3,254 / 3,233, 126.3 / 126.7 | 3,234 / 3,239, 127.2 / 121.2 |
+  | ms a window, 107k runs | 16.89 / 16.96 | 16.70 / 17.04 |
+
+  The 107k rows are the two quiet runs of each engine. Four more were noisy on both: prompt 3,263 / 2,714 (rx65) and 3,376 / 3,242 (rx66), decode
+  117.0 / 96.6 and 98.6 / 127.1. rx66's 122.6 is from one of those. Level: two runs of one engine are further apart than the two engines.
+- Replies: short and 18.6k identical in every run. At 107k, 12 of 12 identical in one long session on each engine (`rep.py`). Across restarts a long greedy
+  reply sometimes differs from the usual one on either engine: rx65 2 replies in 4 starts, rx66 5 in 4 starts. Three of rx66's five are one start: it split
+  once and then reused another saved point (99,879 tokens, not 92,196), and two of those three replies are what rx65 also gives from that point. The first
+  cause of these splits was not found. rx39 and rx64 gave the same 107k replies in 7 of 7 runs with 7,763 slots, so look here first if it matters.
+- Same cache size is needed to compare: `--expert-cache 6800` came out as 7,657 and 7,682 slots, and then most replies differ.
+- Through the plain launcher on rx66: a saved chat after a restart (18,638 of 18,659 tokens reused, 0.37 s), pictures 4 of 4 (1080p 4.3 s) with the same chat
+  replies before and after, `--iq3s` 157.9 t/s, `--uncensored` 155.2, `--q4s` 119.5. 0 non-finite in every run. Lowest free VRAM 446 MiB (107k, 7,682 slots).
+- Saved chats: rx66 keeps its own `rx66/` folder, so rx65's chats stay but do not show up in it.
+## Speed scan of the code and the saved runs (2026-12-23, later; user: "scan the code to see if there's anything regressing the speed"; no GPU;
+the two launcher fixes below were applied the same day)
+
+- **The cleanup (rx66) costs nothing.** Everything it removed was off by default, and the path left behind is the same code. GPU time a window is the same on
+  rx64, rx65 and rx66 at the same slots (for example 10.25 / 10.28 ms). `z2` (rx65, 160.2 t/s against rx64's 163.9) was CPU time on cache misses, i.e. machine load.
+- **Upstream's layer-major prompt mode also runs on Swift, not only on Q4_K_S** (prefill.cpp, `spill_lm_auto`). It turns itself on when 55% of the experts are outside
+  VRAM while a prompt is read: on Swift IQ3_XXS with the full loan (2,981 slots) that is about 7,589 slots or fewer. Six of the 107k runs above with 6,855 slots
+  (f65a, f65b, f66b, h65a, h65b, h66a) used it throughout, h66b for the first read only; f66a, q65a and q66a declined it.
+  - 107k prompt at 6,855 slots: 33.0-33.3 s with it (f65b, noisy, 39.6), 31.4-31.9 s without. Its saved points lie 15,366 tokens apart, not 7,682, so the follow-ups
+    read twice as much: 4.6-5.4 s against 2.7-3.2 s (q65a, q66a).
+  - With the launcher's own cache size it was declined every time since `STRATA_PREFILL_LM_MARGIN_MIB` is set (n1, n3, pq1, pq3, pq-nopic, all Q4_K_S; no long Swift prompt below
+    7,589 slots has been run that way). A fixed `--expert-cache` leaves room for it. **Off in the launcher now**
+    (`STRATA_PREFILL_LAYER_MAJOR=0`, rx64 on, every mode; `STRATA_PREFILL_LAYER_MAJOR=1 qwen4` lets it run).
+  - Q4_K_S, 18.6k re-reads: 5.9-6.2 s with it (g3, g4), 6.5 s without (n1, n3), so there it was slightly faster, but only without the safe reserve. With the reserve it
+    never ran, so switching it off changes nothing there.
+  - **It explains most of the 107k reply splits left open above.** It adds the experts in another order (FP32 rounding), and free VRAM decides per prompt whether it runs.
+    With it 5439 / 38d6 / e66c, declined a6bb / 713e for the last two (f66a, q65a, q66a), h66b switched halfway and gave 61b8. Not explained: f65b's third reply (215f), and
+    f66a's first (7d06) against q65a's and q66a's (c937).
+- **Trap in the launcher, fixed:** the tuned switches went only to engines named `strata.rx64` to `rx69` or `build-q4opt/strata`. `QWEN4_ENGINE=rx70` would have got upstream's gfx12
+  defaults (about 13% slower on short chats) and a flat 800 MiB reserve, the state that gave non-finite logits, and would have used the rx32 chat folder, where an engine prunes other
+  builds' chats at start. An `EXE=` elsewhere missed the switches and the folder too, but not the reserve (without the GPU picture reader the desktop's share was already added). Now the
+  launcher and `serve.sh` read the revision out of the engine file (`kForkRev`, 10 ms): folder names lie (`build-rx42` holds rx51, `build-rx62` rx65). `--clean-cache` covers every
+  `rxN` folder. Checked with a stand-in server, old launcher against new: plain, `--iq3s`, `--uncensored`, `--q4s` and rx65 differ in the layer-major switch only; rx39, rx32 and rx18
+  in nothing; a fake rx70 gets the switches, 3,044 MiB (800 + the desktop's 2,244) and its own `rx70/`. No engine was started.
+- **`--prefill 8192` against 16384 with resident experts, measured (user: "Card is free, run it"): 8192 stays.** rx66, Swift IQ3_XXS, 6,855 slots in every run, layer-major off,
+  order 8k 16k 16k 8k (`runs/qw-rx62` pf8a, pf16a, pf16b, pf8b), no non-finite logits:
+
+  | | 8k chunks | 16k chunks |
+  |---|---:|---:|
+  | 107k cold | 27.8 / 28.4 s (3,865 / 3,784 t/s) | 26.7 / 26.1 s (4,034 / 4,122) |
+  | 107k, last question changed | 2.6-3.0 s (7,682 tokens again) | 4.7-5.1 s (15,371) |
+  | 18.6k cold and re-reads | 4.6-4.9 s | 4.5-4.7 s |
+  | experts in RAM | 7.02 GiB | 9.33 GiB |
+
+  16k reads a cold 107k prompt 6% faster (1.7 s) and loses ~2 s on every rewind, for 2.3 GiB more RAM (lowest free 2.7-3.5 GB against 3.0-4.8). Decode is the same. The ~15% suspected from
+  the saved runs (3,376-3,429 t/s with 8k at these slots) was that noisy session, not the chunk. Not measured on IQ3_S. For one-off long prompts: `qwen4 --prefill 16384`.
+- **With layer-major off the 107k replies are the same from start to start:** pf8a = pf8b = q65a = q66a (7ad4 / c937 / a6bb / 713e), and pf16a = pf16b. The chunk size changes them.
+- "host staging" in the prompt timing line is not a copy limit: 25.2 s with 16k chunks and 24.0 s with 8k ones, which copy about twice as often.
+
+## Night of 2026-12-23: looking for more speed on rx66 (user: "try to find improvements for Qwen4 please", GPU given for this night until 07:00)
+
+**Q4_K_S is the user's main model** (said this night; the last three real sessions ran it). Everything before this was tuned on Swift IQ3_XXS. Judge on `--q4s` first, Swift second.
+
+Arms: `rx9060/runs/n1223/arm.sh NAME [VAR=x]` through the launcher (auto cache, swaps on, RESERVE=2560 so every arm has the same slots), 6 stories + coding at ~25k context,
+about a minute each; `q.sh` runs them one after another, `results.txt` has the table.
+
+- **Upstream v0.2.39 (86 commits, read only, not merged):** nothing for Qwen4's speed on this card. Three safety fixes worth porting: the K/V stream's overflow guard (#10738,
+  `kv_stream.cu`), per-granule hipMemSetAccess (#10938, `vmm.cpp`), the page-lock ceiling check (#10733, `layer.cpp`).
+- **Draft depth by cumulative confidence, Swift IQ3_XXS** (`STRATA_MTP_STOCH_TAU` / `STRATA_MTP_CONF_TAU`, upstream switches never tried here; drafting stops when the product of the
+  drafter's top probabilities falls below tau; exact with `STRATA_SPEC_PROB_GATE=top`, the stop does not look at the drawn token). 7,753 slots, one run each:
+
+  | arm | stories t/s | coding t/s | all t/s | tokens/window | ms/window |
+  |---|---:|---:|---:|---:|---:|
+  | base (spec 3, min-p 0.25) | 127.4 / 125.6 | 148.8 / 145.5 | 136.9 / 134.5 | 2.08 / 2.06 | 15.17 / 15.28 |
+  | spec 4, tau 0.65 | 128.5 | 156.1 | 140.5 | 2.17 | 15.44 |
+  | spec 4, tau 0.5 | 127.1 | 148.9 | 136.7 | 2.18 | 15.91 |
+  | spec 4, tau 0.4 | 127.2 | 155.0 | 139.2 | 2.28 | 16.36 |
+  | spec 3, tau 0.35 | 127.1 | 147.2 | 136.1 | 2.07 | 15.22 |
+
+  One more verified row costs ~1.8 ms, one more draft step ~0.8-0.9 ms.
+- **AVX-512 CPU experts on Q4_K_S (`STRATA_FORCE_AVX2=0`): no gain.** It turns on kq_avx512.cpp, which the launcher's switch (chosen on the IQ formats) keeps off. ~25k context,
+  5,201 slots: 110.1 t/s against 112.4 / 110.4 for the bases around it; CPU experts 0.91 ms a window against 1.04 / 0.88. The launcher keeps AVX2.
+  Repeat 109.9. Baseline of the night, Q4_K_S at ~25k, six runs with nothing changed that is active in decode: 109.4-112.4 t/s, 18.1-18.5 ms a window (GPU 13.95, draft 2.07, CPU experts 0.9-1.0,
+  swaps ~0.3), 2.00-2.08 tokens a window, 5,201 slots. A gain must clear ~2 t/s.
+- Test traps: the launcher hard-sets `STRATA_RESIDENT_PIN=0` (set it in an `EXE=` wrapper, `n1223/pin-rx66.sh`); the suite is an argument of launch-check.sh, so `SUITES=` had to be read in arm.sh.
+- **Draft depth on Q4_K_S: no gain.** tau 0.65 at spec 4 112.0 t/s (its base 112.0), tau 0.7 at spec 5 111.2 (bases 109.4-112.4). A replay of every rule on a full-depth trace
+  (`n1223/policy.py`, 2,371 windows) promised +3.7% for tau 0.7 at spec 5; the card says no. Swift's +3-4% above is one run, not repeated.
+- **Agent-scope fences: no gain** (`n1223/hook/scope.cpp` rewrote the acquire of 2.5 million packets from system to agent, mapped readers kept): 110.9 t/s, GPU 13.89 ms a window against
+  13.91-14.03. 0 non-finite.
+- **Page-locked experts (`STRATA_RESIDENT_PIN=1`), Q4_K_S:** the wait for swapped experts goes (adapt wait + join 0.2-1.1 ms a window -> 0.00-0.02): 18.08 ms a window against 18.14-18.53, 111.4 t/s.
+  `STRATA_EXCHANGE_ROTATE=1` on top: 17.7-18.06 ms, 114.9 / 113.7 t/s, but 0.5 GiB more locked RAM (two runs tripped the test's 4 GiB guard). With it, `--adapt-every 1` gains nothing (17.79 ms).
+- **Tool results on Q4_K_S at 30k** (suite `turns`, REPS 2, 5,201 slots, mean ms by result size):
+
+  | arm | 24 | 48 | 90 | 130 | 200 | 300 | 600 | 1,200 | 2,000 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | launcher, rx66 (two runs, equal) | 265 | 668 | 754 | 809 | 864 | 980 | 1,149 | 1,195 | 1,424 |
+  | `STRATA_PREFILL_CPU_SHARE=auto` | 265 | 456 | 509 | 576 | 663 | 860 | 1,024 | 1,208 | 1,533 |
+  | `STRATA_RESIDENT_PIN=1` | 252 | 500 | 554 | 592 | 638 | 718 | 853 | 1,032 | 1,272 |
+  | both | 252 | 359 | 387 | 494 | 560 | 636 | 766 | 936 | 1,194 |
+  | both, **rx67** | 251 | 269 | 288 | 307 | 338 | 376 | 503 | 723 | 975 |
+  | rx67 alone | 262 | 540 | 620 | 653 | 696 | 789 | 940 | 920 | 1,040 |
+  | rx67, `STRATA_PREFILL_CPU_SHARE=auto` | 264 | 350 | 392 | 458 | 494 | 582 | 757 | 1,019 | 1,298 |
+  | rx67, `STRATA_RESIDENT_PIN=1` | 252 | 359 | 393 | 456 | 448 | 508 | 614 | 706 | 932 |
+
+- **rx67 (kForkRev rx9060.67): IQ4_XS gate/up with IQ4_XS down on the fused int8 prompt kernels** (`iq_down_pair_requested`, one condition; both kernels were there, the pair was not allowed). That pair is
+  22 of Q4_K_S's 40 layers: 32 of 40 layers fused now, 10 before. The FP16 path spent ~75% of a short read on dequantizing and FP16 GEMMs. A 28.4k prompt: 3,010 -> 3,654 t/s with the switches above.
+  Left on FP16: 8 layers with Q2_K / Q3_K / Q4_K gate/up. Swift has no such pair.
+  Ablation (rows above): each part helps alone; the CPU share without the page lock loses from 1,200 tokens up (2,000: 1,299 against 1,040 ms), so it belongs with the page lock.
+  Accuracy: `STRATA_PF_UD_PARITY` on layers 3, 6, 15, 24, 31, 38: a_rel_rms 7.6e-8..8.9e-8 on the live int8 inputs, b_rel_rms 1.03-1.31% against FP16 (the same as the pairs already on), bad_sums 0.
+  Quality (`qqcont.py`, 16,000-token prompt, then 3,600 scored positions, against every layer on FP16): rx66 as launched 96.00% top-1 / KL 0.0112 / PPL +0.47% (-0.16 to +1.09);
+  rx67 + page lock + share 96.19% / 0.0109 / +0.51% (-0.08 to +1.09). First token after 18 tool results against rx66: 18/18 the same, KL mean 0.0002, max 0.003.
+- The page lock and RAM: today's pageable copy is not locked (no mlock), so Linux may move it to zram; the page-locked one stays. Lowest MemAvailable in the tests is the same (4.2-4.9 GB).
+  Refused or short on RAM: the engine locks in steps with 4 GiB kept free, or falls back to the pageable copy by itself.
+- **rx68 / rx69: the other K-quant gate/ups.** rx68 also took Q2_K, Q3_K and Q4_K gate/ups with IQ4_XS or Q4_K downs (all 40 layers). Seven of the eight pass the parity check (b_rel_rms 0.99-1.40%); layer 0,
+  Q2_K / IQ4_XS, is wrong: b_rel_rms 3.68 (368%), with a_rel_rms and bad_sums clean, because those two only test the down. Cause: `native_w11_kernel` declares `wmin` for Q2_K's per-16 minimums and
+  never writes or reads it. **Do not turn on a Q2_K gate/up or down on this kernel**, and judge a parity run by both error columns. rx69 (rx9060.69) leaves Q2_K out: 39 of 40 layers.
+- **rx69 with the page lock and the CPU share, Q4_K_S** (`n1223/pin-rx69.sh`):
+  - Tool results at 30k, mean ms (sizes as above): 252 / 240 / 254 / 277 / 289 / 352 / 461 / 685 / 921. All 18 reads 7.46 s; rx66 before and after 16.21 / 16.22 / 16.29 s (-54%).
+  - Opening prompt 25k: 3,742 t/s against 2,824-2,971. 95k: 3,698 against 3,000, needles 3/3 on both. (One 28k read at 2,144 t/s: swap after a compile, 60,700 major faults.)
+  - Decode unchanged: 115.0 t/s, 18.33 ms a window; rx66 next to it 113.1, 18.30.
+  - Quality: parity on layers 1, 2, 10, 12, 13, 20, 39: b_rel_rms 1.03-1.66%, bad_sums 0. After a 16k prompt, 3,600 positions: 95.64% top-1 / KL 0.0124 / PPL +0.48% (-0.17 to +1.09) against all-FP16
+    (rx66: 96.00% / 0.0112 / +0.47%); against rx66 PPL +0.01% (-0.69 to +0.68). First token after 18 tool results: 18/18, KL mean 0.0005, max 0.007. Pictures 2/2, smoke OK, 0 non-finite.
+  - GTT 13.7-14.0 GiB of the 15.25 GiB TTM limit, and it does not grow with the chat (the K/V host copy is registered memory, which does not count).
+- **`STRATA_PIN_GUARD=2` (lock in steps): no.** GTT only 2.6 GiB, but 3 of 3 runs stalled in the first round of tool results, 7-9 driver pauses each (sum of 18 reads 8.9-9.3 s against 7.4-7.5 s): Linux
+  moves registered pages and the driver pauses the GPU. The normal lock: 1 of 6 runs had such pauses (q470, right after a compile), the others none.
+- **Swift with the same two switches: a trade, off by default** (`STRATA_RESIDENT_PIN=1 qwen4` turns both on). 4 runs against 6, alternating; median ms, with / without: 24 204 / 206, 48 221 / 274,
+  90 227 / 294, 130 244 / 310, 200 263 / 332, 300 294 / 371, 600 388 / 432, 1,200 564 / 552, 2,000 809 / 769. All 18 reads 6.38-6.57 s against 6.78-7.66 s: the baseline has a slow and a fast mode
+  ("The tool-result flip"), the page-locked runs do not. Judge Swift tool results by several runs, never by one pair.
+- **In the launcher from 05:42 to 06:11 (the page lock is off again, see the hang below): rx69 for every model; `--q4s` also page-locks and takes `STRATA_PREFILL_CPU_SHARE=auto`.** Back: `STRATA_RESIDENT_PIN=0` (both switches), `QWEN4_ENGINE=rx66`,
+  `STRATA_PF_FUSED_IQD=0` (every layer FP16). Checked through the plain launcher: tool results 252 / 238 / 258 / 273 / 292 / 348 / 456 / 666 / 926 ms, first token 18/18 against rx66; decode 112.6 t/s,
+  18.10 ms a window; a 238,830-token prompt 3,362 t/s against 2,737, needles 3/3, lowest MemAvailable 2,254 MiB against 2,514 (the K/V host copy takes 2.7 GiB there); 0 non-finite.
+  Swift on rx69: first-token distributions identical to rx66 (18/18, KL 0), speed the same.
+- **rx70 (rx9060.70) in the launcher: upstream 5eedc4a7a's guard in `kv_stream.cu` (#10738).** When a call missed more K/V pages than there are slots, the resolve kernels wrote past `miss_block[n_slots]`; now
+  they drop the page. An out-of-range page id is skipped too. Never seen here, a guard only. Against rx69: Swift first-token distributions identical 18/18; Q4_K_S KL 0.00003 (the CPU share's own run-to-run
+  spread); decode 113.7 / 111.2 t/s; 94,877 tokens 3,760 t/s, needles 3/3; tool results 7.41-7.44 s for all 18 reads. Not ported from v0.2.39: the WDDM, UMA and DFlash2 fixes.
+- **Swift, draft depth 4 with tau 0.65: no gain after all.** Three alternating pairs on rx70 (stories + coding, 25k): 135.0 / 137.7 / 134.7 t/s at depth 3, 133.9 / 135.1 / 137.6 with it. The +3-4% above was one run.
+- **Short reads, page-locked Q4_K_S:** the batched path beats the reply path from ~44 tokens up (49 tokens 207 against 258 ms, 62 214 against 281), Swift at ~60 (page lock off). `--short-read 44` comes with
+  `STRATA_RESIDENT_PIN=1` on `--q4s`.
+- **GPU hang with the page lock (06:07:52, arm q4sr64b, rx70, `STRATA_RESIDENT_PIN=1` + share): the page lock was OFF by default from 06:11 to 07:58, and is back on with capped copies (next section).** First prompt after a start (28,407 tokens), layer 35 of the first
+  chunk; the engine's watchdog stopped it after 60 s (SIGABRT, core dump of pid 722645, `coredumpctl`). Main thread: `sched_yield` in `Prefill::run_impl`, waiting for the chunk. One ROCr `AsyncEventsLoop` thread was
+  running without sleeping, the other in `kfd_wait_on_events`. No GPU fault, no kernel message in that minute.
+  - 1 hang in ~40 page-locked starts; none in ~35 pageable ones tonight, none in any other saved run. So probably the page lock, not proven; rx70 was the engine, and 13 of its page-locked runs were fine.
+  - Kernel log: 6 "page allocation failure: order 4-6" in `kfd_wait_on_events` since 12-20, all tonight, all in page-locked runs ~10 s after the start (05:24:19, 05:25:39, 05:53:49, 05:54:51, 06:05:41, 06:09:06).
+    Free lists then: nothing of 256 KiB or more. Each copy from locked memory is an async signal, so the driver's wait list grows to 256 KiB and needs one block of it; pageable copies wait in the staging buffer.
+  - In the core dump that loop is not stuck: it scans its list of pending signals, at index 5,558, and the one it looks at is still 1 (not done). So ~5,500 expert copies were queued (5,039 experts are outside VRAM)
+    and one of them never finished, with the rest and the prompt's compute behind it. Which one, and why, is open.
+  - Next: fewer signals per chunk (batch the expert copies); or lock less than all 11 GiB. A fix needs ~100 clean page-locked starts before it is a default again.
+- **The `--q4s` default since 06:13: rx70, pageable copy, `STRATA_PREFILL_CPU_SHARE=auto` with `STRATA_PREFILL_CPU_SHARE_MAX=1024`.** Mean ms by result size (24 48 90 130 200 300 600 1,200 2,000), 30k chat, two
+  runs each, alternating: with the share 260 / 323 / 367 / 410 / 459 / 551 / 725 / 873 / 943, all 18 reads 9.75 / 9.88 s; without 264 / 500 / 568 / 611 / 665 / 757 / 882 / 870 / 940, 12.08 / 12.15 s; rx66 16.21-16.29 s.
+  The limit matters: with the share's own 3,072 the 2,000-token reads lose 25% on pageable memory (rx67: 1,298 against 1,040 ms). `STRATA_PREFILL_CPU_SHARE=0` undoes it.
+  16 fresh starts of this default, each with a 28k prompt and three tool results: 0 hangs, 0 non-finite, 0 failed driver allocations. First token after 18 tool results against rx66: 18/18, KL mean 0.0005, max 0.008.
+- **Swift with the share limited to 1,024 on pageable memory: no.** Two alternating pairs: with 7.4 / 6.8 s for all 18 reads, without 7.7 / 6.8 s, inside its slow / fast modes.
+- **Final check of the `--q4s` default through the plain launcher (06:21):** decode 110.0 t/s, 18.17 ms a window (tonight's rx66 baselines 109.4-113.1); 25k prompt 3,682 t/s (2,824-2,971); 238,832 tokens
+  3,223 t/s (2,737), needles 3/3, lowest MemAvailable 2,864 MiB; pictures 2/2; 0 non-finite.
+- **16 more page-locked starts: 0 hangs, but 5 failed allocations in `kfd_wait_on_events`** (the default: 0 in 16). So 1 hang in ~56 starts. `STRATA_RESIDENT_PIN=1` stays opt-in.
+- **Next lead at that point (done below, "Page lock with capped copies"; the page lock is the `--q4s` default from 07:58):** a safe page lock (Q4_K_S tool results 9.8 -> 7.4 s for the 18 reads): copy neighbouring experts of a layer in one transfer, so a chunk
+  makes tens of signals and not ~5,500, then ~100 clean starts. Swift: `STRATA_RESIDENT_PIN=1` gives 48-600 tokens -10 to -23%, 2,000 +5%.
+
+### Page lock with capped copies (2026-12-23, from 06:43, rx70, no engine change)
+
+- **Cause of the signal pile-up, counted with an LD_PRELOAD probe on the ROCm runtime (`rx9060/runs/n1223/hook/sig.cpp`), Q4_K_S, 28k prompt + 4 tool results, peak of async signal handlers waiting at once:**
+  pageable 133; page-locked **5,564**; page-locked + `STRATA_PREFILL_ROUTED_STREAM=1` **105**; page-locked + `COPY_EVENT_EVERY=64` + `COPY_WAIT_DEDUPE=1` 291. A pageable copy makes the issuer wait for the staging
+  buffer, a page-locked one returns at once, so the whole chunk was queued. ROUTED_STREAM keeps at most 16 copies queued. Same speed in all page-locked setups (28k prompt 3,835-3,870 t/s, 300 tokens 370-388 ms).
+- The launcher sets `STRATA_PREFILL_ROUTED_STREAM=1` whenever `STRATA_RESIDENT_PIN=1`. An existing switch; the "no gain" entries for it above are about speed with ordinary memory and still hold.
+- Replies: 18/18 first tokens the same as rx66 (KL mean 0.0002, max 0.003) and as rx70 page-locked without the cap (mean 0.00005, max 0.0006). 18 reads (two rounds, ms): 24 252/249, 48 246/228, 90 260/251, 130 278/271, 200 293/290, 300 362/330, 600 461/454,
+  1200 666/667, 2000 943/892. Pictures 2/2.
+- 250k prompt, first try: stopped by the 2,000 MiB RAM guard at 230,869 of 238,827 tokens (3,397 t/s so far, no stall). The desktop used ~540 MiB more than in the 06:22 run (22,134 against 22,670 MiB free at the start).
+- **200 fresh page-locked starts with the cap (06:49-07:58, 28k prompt + 48- and 300-token results): 0 hangs, 0 failed driver allocations, 0 GPU resets, 0 non-finite.** Without the cap: 1 hang in ~56 starts, 5 failed
+  allocations in the last 16. At 1 in 56, 200 clean starts by luck: 2.7%. 48 tokens median 249-250 ms (246-316), 300 376-377 (368-429).
+- 250k prompt again (guard 1,600 MiB): 238,830 tokens at 3,427 t/s, needles 3/3, 111.4 t/s after it, lowest MemAvailable 2,388 MiB. RAM taken over the run 19.5 GiB, the same as pageable (locked 19,457-19,596 MiB,
+  pageable 19,634): the lock costs no more RAM, but it cannot be swapped out. Decode 112.1 t/s, 18.16 ms a window (shipped pageable 110.0). Smoke OK.
+- **`--q4s` default since 07:58: `STRATA_RESIDENT_PIN=1` + `STRATA_PREFILL_ROUTED_STREAM=1` + CPU share auto + `--short-read 44`.** Back: `STRATA_RESIDENT_PIN=0`. Swift stays pageable.
+- The hang itself is not explained down to the signal that never finished; the cap removes the pile-up it happened in. If a prompt ever stalls for 60 s again, look for "no progress for 60 s" in engine.log, go back with
+  `STRATA_RESIDENT_PIN=0` and write it down here.
+- Test traps: a hang pattern of `hang` matches "exc**hang**ed"; a `pgrep -f` wait matches its own command line; a big search during a run trips the RAM guard. The many-starts test is `rx9060/runs/n1223/stress.sh`.
+- Plain `qwen4 --q4s` checked after the change (08:00): page-locked and capped; 24 255, 48 247, 90 259, 130 278, 200 286, 300 359, 600 457, 1,200 669, 2,000 937 ms; first tokens 9/9 as rx66 (KL max 0.0001); decode
+  18.47 ms a window, 117.2 t/s (3.13 tokens a window by luck of the text); pictures 2/2. `STRATA_RESIDENT_PIN=0`: pageable, 370 / 590 / 937 ms. Swift: pageable, its usual times.
+
+### DFlash2 with sampled drafts (rx72 / rx73, 2026-12-23, user: "make dflash2 work, it should be a lot faster"): it works, it ties the MTP, the MTP stays
+
+**Why every earlier DFlash2 test only tied the MTP.** Chats run at temperature 1.0. The MTP's drafts are drawn from its own distribution q and
+judged by rejection sampling (`STRATA_SPEC_PROB`, accept with min(1, p/q); +4.8% for the MTP in batch 130). DFlash2 never got that: it proposed the
+greedy chain and a draft counted only when it equalled the token the target had sampled. The model card's acceptance (HumanEval 4.52, SPEED-Bench
+coding 3.91, MT-Bench 2.79 at temperature 1.0) was taken with sampled drafts. So batches 94-98 and 127-128 compared the MTP with half of DFlash2.
+- Batch 94 (df2b) was worse off still: no causal mask, although the drafter's config says `is_causal: true`. rx18 and later have it. The torch
+  reference `terminal/tools/dflash2/dflash2_ref.py` has the same mistake, so the parity check could not see it.
+
+**What rx72 does** (`core/df2_sample.hpp`; only sampled requests with `STRATA_SPEC_PROB=1`, serial loop):
+- The selector already scores all 16 candidates of a row for each of the 16 candidates before it. The GPU copies that table (97 x 16 scores) and the
+  candidate ids to host memory, and the host draws the chain: top_k, top_p, min_p and temperature of the request, Philox (seed, position).
+- The verifier gets the q lists through the MTP's path (`set_spec_q`). Greedy requests and the command line keep the greedy chain.
+- `--draft-conf` reads each row's LARGEST probability, never the drawn token's: a width that depends on the draw would bend the output.
+  "Lookup or DFlash2" is decided from the policy as it stood when the request started, at the drafter's most used width (`DraftPolicy::usual_width`).
+- `STRATA_DF2_ROW_CONF=a,b,...` (rx73): the width rule. A row's largest probability goes through a measured acceptance curve (`df2_accept`), and draft j joins
+  while the product is at least the j-th number. It replaced rx72's `STRATA_DF2_PROB_BASE`, which assumed acceptance above q's top; the card showed the opposite.
+- `df2_sample_test` (CPU, 1M trials a case): the joint distribution of three tokens over many gated rounds is the target's in 4 of 4 settings
+  (chi2 2989 / 3019 / 2475 / 2679 against bounds 3385 / 3358 / 2734 / 2835). The control that gates on the drawn token fails (167,872).
+
+**On the card (16:40-17:00, `runs/n1223/df72.sh`, launcher settings, stories + code at ~25k tokens, RESERVE 2560, thinking as the suites set it).**
+
+| arm | model | stories t/s | code t/s | all | tok/w | ms/w | draft ms |
+|---|---|---|---|---|---|---|---|
+| swm1, swm2: MTP | Swift Q4_K_S | 108.6, 106.6 | 123.0, 121.1 | 115.1, 113.1 | 2.08, 2.04 | 18.05, 17.99 | 2.02 |
+| swd1: RadixArk, conf 0.35 | same | 104.6 | 120.2 | 111.6 | 2.19 | 19.64 | 2.81 |
+| sws1: Swift-trained, conf 0.35 | same | 105.7 | 122.2 | 113.1 | 2.27 | 20.03 | 2.81 |
+| sws3: Swift-trained, ROW_CONF | same | 103.6 | 127.0 | 113.7 | 2.31 | 20.27 | 2.81 |
+| sws2: the same, 8 driver pauses (void) | same | 101.1 | 118.5 | 108.8 | 2.28 | 20.96 | 2.82 |
+| swq1: Swift-trained as Q4_0, conf 0.35 | same | 104.2 | 115.0 | 109.1 | 2.07 | 18.97 | 2.24 |
+| iqm1: MTP | Swift IQ3_XXS | 128.0 | 147.2 | 138.5 | 2.12 | 15.31 | 1.98 |
+| iqs1: Swift-trained, ROW_CONF | same | 124.0 | 144.6 | 135.2 | 2.32 | 17.18 | 2.79 |
+
+- One arm each except the MTP on Q4_K_S. Tokens a window move 3-6% between arms by the sampled text alone, so differences under ~4% are not settled. No non-finite logits in any arm.
+- **The drafter is over-confident.** Acceptance by the row's largest probability: 0.4-0.5 41%, 0.6-0.7 52%, 0.8-0.9 65%, 0.9-0.97 76%, 0.995 up 94%. Depth adds nothing.
+- Median round by width on Q4_K_S: T 2-8 = 17.3, 18.6, 20.2, 22.0, 24.3, 27, 31 ms. The last rows cost 3-4 ms each.
+- ROW_CONF against conf 0.35 on the same traces (`df2rule.py`, modelled, fitted on the data it is judged on): +3%. The arms are too noisy to confirm it.
+- **What is left:** the draft step. Profile without its graph 2.7-2.8 ms: gate + up 0.56, attention 0.50 (its K/V are ~4 MB a layer: far over the byte floor), head 0.37, down 0.31.
+  With the MTP's 2.0 ms the same windows would give ~118 t/s, +4% over the MTP. That is the ceiling of kernel work here.
+- Untested, exact, and good for the MTP too: block verification (judging the drafts jointly, not row by row) accepts a little more than rejection sampling.
+- Tools (40 sampled calls): Swift Q4_K_S 38 (MTP) and 38 (DFlash2), ISTA Q4_K_S 39. Similar misses: mostly a second tool call in place of the answer.
+
+**Opt-in:** `DRAFTER=dflash2 qwen4 --q4ks` (rx73, `DF2_PACK` the Swift-trained drafter, `DF2_ROW_CONF`, `DF2_SPEC` 8, `DF2_RESERVE_MIB` 100). The MTP stays the default on rx71.
+**The Swift-trained drafter:** quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent rev 5dcb1836 (790 MB, Apache-2.0, SHA-256 0aea4af2... checked) in ~/Documents/Strata/models/qwen4-dflash2-swift-agent-src,
+packed to ~/Documents/Strata/packs/qwen4-35b-a3b-dflash2-swift/. config.json identical to RadixArk's.
+
+### Swift Q4_K_S (2026-12-23, user: "use that one instead of the non swift version")
+
+- **Plain `qwen4` is Swift Q4_K_S since 2026-12-23 evening (user's choice; IQ3_XXS before: `--iq3xxs`).** `--uncensored` stays on IQ3_XXS. Older entries that say "plain" mean IQ3_XXS.
+- **The flag is `--q4ks` since 2026-12-23 evening (user's choice); `--q4s` in older entries is the same thing and no longer works.**
+- `--q4ks` = [UkisAI Swift GSQ-RCO Q4_K_S](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF/tree/1f20032ba72973b5c9d87926d2de50c83b406dd4). `--q4s --ista` = ISTA's, whose files stay.
+- The model card: ISTA's allocation; 100 attention tensors are Swift's, the other 811 (experts, head, embeddings, MTP) are byte for byte ISTA's. So the speed work above applies as it is.
+- Installed 16:38: first shard in ~/Documents/Strata/models/dl-swift-q4_k_s (SHA-256 47b07532... checked), `trunk40-SWIFT-Q4_K_S.gguf`, pack `qwen4-35b-a3b-swift-q4_k_s`. Compared with ISTA's shard:
+  the same 911 names, types and shapes; 1 MiB samples of each tensor equal in 811, different in the 100 attention tensors. Launcher check on rx71 (`runs/n1223-swq4ship`): chat, both pictures right, tools 38/40, no non-finite logits, peak VRAM 15,463 MiB.
+- The launcher's Q4_K_S settings (page lock, `--short-read 44`, CPU share) follow the quant now, not the publisher. Both share one chat cache folder, as Swift and ISTA IQ3 do.
+
+### Q4_K_S decode: its experts were never on the fast kernels (2026-12-23 14:30-15:00, user: "make it faster pls"; no GPU yet, nothing measured on the card)
+
+- **Found in last night's trace (`runs/n1223-q4prof`):** `STRATA_EXPERTS_FLAT` (12-12) takes IQ1_M, IQ2, IQ3 and Q4_K at one token. Q4_K_S has IQ4_XS experts in 37 of its 40 layers, so its trunk still ran the
+  older kernels: gate/up 1,629 us and down 741 us a window for IQ4_XS, 369 us for the Q4_K downs, ~3.1 ms for all experts.
+- **rx71 (kForkRev rx9060.71, `build-q4opt/strata.rx71`, not in the launcher):** IQ4_XS on the flat kernels (the decoder of `mmvq_flat.cuh`), Q4_K at every window width with two entries sharing a decode,
+  and a layer with one supported side runs that side flat and the other on the old kernel (Q3_K / Q2_K gate/up). Same switch, `STRATA_EXPERTS_FLAT=1`. Builds; 0 spills; IQ2/IQ3 register counts as in Codex's report.
+  Swift's pairs take the same path as before. To watch: the Q4_K gate/up now needs 183 VGPRs and the MTP drafter uses it too.
+  Expected from Swift's types (6-18% cold): 0.15-0.4 ms of a ~18.2 ms window.
+- **Swap policy, replayed on the CPU (`n1223/cachesim.cpp`, 14,158 real windows of `runs/trace/routing.bin`, 5,216 slots; replay 93.3% hits, live 92-98%).** Missed experts a window: launcher (every 2, 48 swaps, decay 0.70)
+  43.4; decay 0.95 40.1; decay 0.95 with 96 swaps 39.1; victims from any layer with the same expert layout, decay 0.95, 96 swaps 36.6; 700 slots more 30.8. A long-term count mixed in is worse. A miss costs
+  ~0.029 ms (fit on `n1223-fddec`), so 4-7 fewer are worth ~0.1-0.2 ms. The old "decay 0.85: dead" was one run on IQ3_S, before the page lock.
+  The cross-layer rule needs `stage_exchange` / `resident_stage_swaps` to take two layers: not written, only worth it if the decay arm shows a gain on the card.
+- **On the card, 16:05-16:23 (user: "it's free").** `expbench --check`: 350 cases, 0 of 78,561,280 bytes differ from the old kernels. Timed, T=3, us old/new a pair of kernels:
+  23/23 cold 118.8 / 117.3, hot 59.3 / 42.8; 23/12 cold 120.3 / 117.9, hot 67.7 / 46.2; 12/12 cold 124.4 / 121.6; 12/12 at T=1 (the drafter) cold 62.2 / 53.0; 11/23 no change. Cold is what the engine sees and
+  it is at the VRAM's bandwidth (~285 GB/s of 320), so the gain is 1-3% of a pair, not the 6-18% guessed above: ~0.1 ms a window.
+- **Engine, `--q4s`, ~25k context, order rx70 rx71 (decay arm) rx71 rx70.** Stories, ms a window: rx70 17.94, 17.76; rx71 17.68, 17.64 (GPU wait 14.17, 14.07 against 13.90, 13.95). Code: rx70 18.27 (its first
+  arm tripped the RAM guard at 4,087 MiB after 310 windows, void); rx71 18.49, 18.32 (GPU wait 13.87 against 13.68, 13.55; CPU experts 0.95 against 1.19, 1.18). t/s does not show it: stories
+  106.2, 106.7 against 107.1, 105.5. So ~0.2 ms (1%) of GPU time, below the run-to-run spread of the speed itself.
+- **`--adapt-decay 0.95 --adapt-swaps 96` (one arm, rx71): no gain.** The replay was right about the misses (CPU experts 0.66 against 0.82, 0.80 ms) but the GPU wait rose as much (14.02 against 13.80, 13.77):
+  18.08 ms a window against 18.03, 17.94. The cross-layer swap rule is not worth writing for the same reason.
+- **Swift, ~25k, order rx70 rx71 rx71 rx70:** 15.26, 15.16 ms a window on rx70; 15.18, 15.14 on rx71. Unchanged, as it should be.
+- **In the launcher since 2026-12-23 ~16:22 (rx71 is the default, `QWEN4_ENGINE=rx70` goes back).** `--q4s` from the launcher (`runs/n1223-q4ship71`): chat, both pictures right, tools 10/10, no non-finite logits.
+  What is left for Q4_K_S: its kernels read VRAM at ~90% of the bandwidth, so more slots is the lever (replay: 700 more = 30% fewer misses, ~2% by the miss cost, not measured; needs the desktop off the card).

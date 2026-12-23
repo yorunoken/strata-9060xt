@@ -39,10 +39,6 @@
 #include "experts_flat.cuh"
 #endif
 #include "s26_tsum.cuh"
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-#include "mmvq_block.cuh"
-#include "strata/kernels/mlp_fuse.hpp"
-#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -5351,12 +5347,6 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
     }
 }
 
-// STRATA_LDS_DOWN_IQ2=1: the IQ2_XXS / IQ2_XS / IQ2_S downs (Unsloth UD's low-bit layers) on native_down_lds_kernel like
-// the IQ3 ones, instead of native_down_multi_kernel: the same row-dot tree, so the same sums (native_expert_parity).
-bool lds_down_iq2_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_LDS_DOWN_IQ2"); return v != nullptr && std::atoi(v) != 0; }();
-    return on;
-}
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
@@ -9633,13 +9623,20 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const char* v = std::getenv("STRATA_EXPERTS_FLAT");
         return v && std::strcmp(v, "1") == 0;
     }();
-    if (flat && !v1 && g_exp_mode < 0 && g_exp_phase != 3 && cap_entries <= 48 && cap_groups <= 48 &&
-        (grid_groups <= 0 || grid_groups >= cap_groups) &&
-        experts_flat(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, (int) cap_groups, (int) cap_entries,
-                     X, hq, out, stream, g_exp_phase)) {
-        check("native_expert_grouped/flat");
-        return;
-    }
+    // true: the flat kernels ran this phase (0 both, 1 gate/up, 2 down); false: nothing was launched
+    auto flat_run = [&](int phase) {
+        const bool ran = flat && !v1 && g_exp_mode < 0 && cap_entries <= 48 && cap_groups <= 48 &&
+                         (grid_groups <= 0 || grid_groups >= cap_groups) &&
+                         experts_flat(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, (int) cap_groups, (int) cap_entries,
+                                      X, hq, out, stream, phase);
+        if (ran) check("native_expert_grouped/flat");
+        return ran;
+    };
+    if (g_exp_phase != 3 && flat_run(g_exp_phase)) return;
+    // one side only (Q4_K_S pairs an IQ4_XS side with a K-quant one): the other side runs on the kernels below
+    const int exp_phase = g_exp_phase == 0 && flat_run(1) ? 2 : g_exp_phase;
+#else
+    const int exp_phase = g_exp_phase;
 #endif
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     // gu_sub16_rows: launch_gu takes the 16-row (16-lane) kernel only for a split format whose rows have exactly 80 calls
@@ -9661,7 +9658,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     // Opt-in IQ3_S / IQ3_XXS / IQ2_S / IQ4_XS NT=512 GU + sub8_512 Down for routed-only (non-sh9) layers (STRATA_IQ3_SH9=1).
-    if (!v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && em0 == 8 && g_exp_phase == 0 &&
+    if (!v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && em0 == 8 && exp_phase == 0 &&
         L.n_embd == 2048 && L.n_ff == 512 && iq3_sh9_env() && iq3_sh9_nt512_ok(true) && sh9_dev_cc_ok() &&
         moe_sh9_iq_type_ok(L.gu_type) && (moe_sh9_iq_type_ok(L.d_type) || moe_sh9_type_ok(L.d_type))) {
         const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
@@ -9721,7 +9718,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                            L.gu_type == 40) &&
                           L.n_ff % 32 == 0);
-    if (fused_gu && g_exp_phase != 2 && !w64_tc_gu_done) {
+    if (fused_gu && exp_phase != 2 && !w64_tc_gu_done) {
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
 #define STRATA_GU_FUSED_PDL(T) launch_pdl(native_gu_fused_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr)
 #define STRATA_GU_FUSED_PDL_512(T) launch_pdl(native_gu_fused_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr)
@@ -9956,7 +9953,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool gs_layout = true;
 #endif
-    if (gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
+    if (gs_layout && !nib_layout(L) && exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
 #define STRATA_GS(T) case T: gs_done = launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq); break;
             STRATA_GU_FMTS(STRATA_GS)
@@ -9974,9 +9971,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         strata::dispatch::kernel(strata::dispatch::kExpert, gu_form, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
     }
 #if STRATA_EXP_LAYOUTS
-    if (g_exp_phase != 2 && !fused_gu && !gs_done) {
+    if (exp_phase != 2 && !fused_gu && !gs_done) {
 #else
-    if (g_exp_phase != 2 && !gs_done) {
+    if (exp_phase != 2 && !gs_done) {
 #endif
 #if STRATA_EXP_LAYOUTS
     const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
@@ -10025,7 +10022,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
     check("native_expert_grouped/gu");
-    if (g_exp_phase == 3) return;   // the bench: gate/up only
+    if (exp_phase == 3) return;   // the bench: gate/up only
     const long long nh = (long long) cap_entries * L.n_ff;
 #if defined(STRATA_HIP_GFX906)
     // gfx906: the separate SwiGLU and q8_1 passes stay the default (the A/B baseline); the RDNA one-pass
@@ -10047,7 +10044,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     check("native_expert_grouped/swiglu");
     }
-    if (g_exp_phase == 1) return;
+    if (exp_phase == 1) return;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (exp_phase == 0 && flat_run(2)) return;
+#endif
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
     // iq_sub64_d: the IQ types' 16-call down rows at FF 512 as 8-lane rows (launch_down's NV16_SUB8 kernel), 32 a block
     const int d_rows = iq_sub64_d(L) ? 32 :
@@ -10923,86 +10923,6 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
 namespace strata::kernels {
 bool gemm_iq_f16_grouped(int, const void*, size_t, int, int, const void*, int, const int32_t*, int, int, float*, int, void*) {
     return false;
-}
-}  // namespace strata::kernels
-#endif
-
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-namespace strata::kernels {
-bool mlp_experts_supported(int gu_type, int down_type) {
-    const auto iq = [](int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; };
-    return iq(gu_type) && iq(down_type) && exp_mode() == 8 && g_exp_phase == 0 &&
-           (down_type == 18 || down_type == 21 || lds_down_iq2_on());
-}
-
-namespace {
-#define STRATA_MLP_LDS_DOWN_ENTRY __device__ __forceinline__ void native_down_lds_block
-#include "native_down_lds.cuh"
-#undef STRATA_MLP_LDS_DOWN_ENTRY
-
-template<int T>
-__device__ __forceinline__ void mlp_shared_down_block(int tile, MlpShared sh, block_q8_1* xq) {
-    const int tid = threadIdx.x;
-    for (int i = tid; i < T * 512; i += 256)
-        mmvq::swiglu_quantize_lane(sh.gate, sh.up, xq, i);
-    __syncthreads();
-    using F = mmvq::Q80Traits<block_q8_0, block_q8_1>;
-    constexpr int rows = T == 1 ? 4 : 2;
-    mmvq::multi_block<F, T, rows, false>(tile, (const block_q8_0*) sh.down_weight, xq, sh.out, 512, 2048);
-}
-
-template<int TD>
-__global__ void __launch_bounds__(256) mlp_down_kernel(const unsigned long long* ptr, const int32_t* start,
-        const int32_t* count, const int32_t* dst, const block_q8_1* hq, NativeExpertLayout L, float* out,
-        MlpShared sh, int n) {
-    // The first 8*n block rows have the unchanged routed grid coordinates, including empty groups.
-    if (blockIdx.y < unsigned(n * 8)) {
-        native_down_lds_block<TD, 256>(ptr, start, count, dst, hq, L, out);
-        return;
-    }
-    extern __shared__ int sh_raw[];
-    auto* xq = (block_q8_1*) sh_raw;
-    const int tile = (blockIdx.y - n * 8) * gridDim.x + blockIdx.x;
-    switch (n) {
-        case 1: mlp_shared_down_block<1>(tile, sh, xq); break;
-        case 2: mlp_shared_down_block<2>(tile, sh, xq); break;
-        case 3: mlp_shared_down_block<3>(tile, sh, xq); break;
-        case 4: mlp_shared_down_block<4>(tile, sh, xq); break;
-    }
-}
-
-template<class Launch>
-void mlp_iq_type(int type, Launch launch) {
-    switch (type) {
-        case 16: launch.template operator()<16>(); break;
-        case 17: launch.template operator()<17>(); break;
-        case 18: launch.template operator()<18>(); break;
-        case 21: launch.template operator()<21>(); break;
-        case 22: launch.template operator()<22>(); break;
-    }
-}
-}  // namespace
-
-void mlp_grouped(const NativeExpertLayout& L, const unsigned long long* ptr, const int32_t* start, const int32_t* count,
-                 const int32_t* dst, const int32_t* tok, const void* xq, void* scratch, float* out,
-                 const MlpShared& sh, int n, void* stream) {
-    const int cap = n * 8;
-    // Same scratch layout as native_expert_grouped. Each float plane here is already 256-byte aligned.
-    auto* hq = (block_q8_1*)((float*) scratch + 3 * cap * 512);
-    const auto s = (cudaStream_t) stream;
-    strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, 2048, 512, L.d_type);
-    mlp_iq_type(L.gu_type, [&]<int TG>() {
-        native_gu_fused_kernel<TG><<<dim3(512 / 32, cap), 256, LDS_NT * 64 * sizeof(block_q8_1), s>>>(
-            ptr, start, count, tok, (const block_q8_1*) xq, L, hq);
-    });
-    check("mlp_grouped/gu");
-    constexpr int tiles_x = 2048 / LDS_RB;
-    const int shared_tiles = 2048 / (n == 1 ? 4 : 2) / 2;
-    mlp_iq_type(L.d_type, [&]<int TD>() {
-        mlp_down_kernel<TD><<<dim3(tiles_x, cap + shared_tiles / tiles_x), 256, LDS_NT * 16 * sizeof(block_q8_1), s>>>(
-            ptr, start, count, dst, hq, L, out, sh, n);
-    });
-    check("mlp_grouped/down");
 }
 }  // namespace strata::kernels
 #endif

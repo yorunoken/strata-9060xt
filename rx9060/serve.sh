@@ -46,7 +46,7 @@ files = []
 size = 0
 try:
     # Hold every engine lock until exit, before removing any snapshots.
-    for base in (root, root / "rx38", root / "rx39"):
+    for base in (root, *sorted(p for p in root.glob("rx*") if re.fullmatch(r"rx[0-9]+", p.name))):
         if not base.exists() or base.is_symlink():
             continue
         for folder in base.iterdir():
@@ -73,10 +73,9 @@ PY
 fi
 if [[ -n $cache_dir ]]; then
     # Each engine prunes other fingerprints on startup. Keep rx32 snapshots usable for rollback.
-    case ${EXE:-} in
-        */strata.rx38) cache_dir+=/rx38 ;;
-        */strata.rx39) cache_dir+=/rx39 ;;
-    esac
+    # The revision comes out of the engine file (kForkRev). A source build's build-q4opt/strata keeps the folder itself.
+    rev=$(grep -saoEm1 'rx9060\.[0-9]+' "${EXE:-/dev/null}" || true); rev=${rev#rx9060.}
+    if [[ ${EXE:-} != */build-q4opt/strata ]] && (( rev >= 38 )); then cache_dir+=/rx$rev; fi
     mkdir -p -m 700 -- "$cache_dir"
     cache_dir=$(realpath -e -- "$cache_dir")
     if [[ ! -w $cache_dir || ! -x $cache_dir ]]; then

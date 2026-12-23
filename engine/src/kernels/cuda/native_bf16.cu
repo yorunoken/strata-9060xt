@@ -17,9 +17,6 @@
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/wave_pad.hpp"
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-#include "strata/kernels/mlp_fuse.hpp"
-#endif
 #include "strata/kernels/grid_pad.hpp"
 
 #include <cuda_runtime.h>
@@ -2466,9 +2463,5 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
     }
 }
 
-
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-int mlp_mmvf_fast() { return mmvf_fast(); }
-#endif
 
 }  // namespace strata::kernels

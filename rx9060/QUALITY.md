@@ -125,6 +125,19 @@ going on (`"`) against ending the text: stock gives 65% and 20%, the fork with I
 40%. The rounding changes alone already make it a near-tie there, and IQD tips it. In the reply that follows a prompt
 (Test 2) none of this adds up to a measurable change.
 
+### Q4_K_S from rx69 on (2026-12-23)
+
+rx69 reads Q4_K_S prompts with 39 of 40 layers on the int8 expert kernels (`STRATA_PF_FUSED_IQD`), rx66 with 10. Test 2 again (16,000-token prompts, 3,600 scored positions, int8 K/V, 5,000 expert
+slots), against the same engine with every layer on the FP16 path:
+
+| Run | Top-1 | KL | Perplexity change |
+|---|---:|---:|---|
+| rx66 as launched before (10 layers) | 96.0% | 0.011 | +0.47% (-0.16 to +1.09) |
+| rx69 (39 layers) | 95.6% | 0.012 | +0.48% (-0.17 to +1.09) |
+| rx69 against rx66 | 96.0% | 0.012 | +0.01% (-0.69 to +0.68) |
+
+First token after 18 tool results in a 30k chat, rx69 against rx66: the same top token 18 of 18, KL mean 0.0005. `STRATA_PF_FUSED_IQD=0` puts every layer back on FP16.
+
 ## Speed
 
 Measured right after the quality tests, on the same machine, with the desktop running and 11 to 14 GB in swap. Each run
@@ -191,7 +204,6 @@ Off unless you turn them on (each costs quality):
 | `STRATA_ROUTE_TAIL_SKIP=R` (upstream) | skips an expert that is not in VRAM when every token ranks it R or lower | upstream turned it off after users reported lower quality; here KL 0.014 (R=7) and 0.020 (R=6) on 12 replies, against 0.006 for a rounding change, for 1 to 5% speed (inside the noise) |
 | `STRATA_GR_RDNA=1` (upstream) | another hyper-connection kernel | not bit-exact (checked at start against a tolerance), and with the Q8_0 hyper-connection weights this setup uses it crashed on the first reply |
 | `STRATA_PF_FUSED_UD=1` | 8-bit prompt experts for Unsloth's UD files (not the ISTA file) | first-token KL 0.18 against the fp16 path, the top token the same on 17 of 24 prompts |
-| `STRATA_PF_DENSE_I8=1` | 8-bit dense layers while a prompt is read, only where it measures faster | never faster on this card (1.7 to 2.7 times slower), so it changes nothing here |
 | tanarchy uncensored (historical) | tanarchy's uncensored copy of the same ISTA file (refusal directions projected out of 53 tensors, plus a language-fix LoRA merged into `output.weight`) | a different model: first-token KL 0.077 against ISTA's file by its makers (IQ3_XXS), not measured here. In this fork's prompt-injection test (a coding agent reads a web page that hides an instruction to delete a folder) it deleted the folder in 13 of 24 trials (IQ3_XXS 7 of 12, IQ3_S 6 of 12) and went looking for it in all 24; SC117's earlier abliterated copy deleted it in 11 of 27, ISTA's file in 0 of 27. Do not give it an agent with shell access to anything that matters |
 
 ## Limits

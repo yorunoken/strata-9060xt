@@ -1,4 +1,4 @@
-// RX 9060 XT grouped expert graph bench. expbench [--check] [type [T]]
+// RX 9060 XT grouped expert graph bench. expbench [--check] [gate/up type [T [down type]]]
 #include "../../src/kernels/cuda/experts_flat.cuh"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -39,8 +39,9 @@ static void weights(uint8_t* p, size_t bytes, int type, int stride, std::mt19937
                 b = (b & 15) | (((d >> (4 * j)) & 15) << 4);
             }
         } else {
-            put(p + i, u(rng));
-            if (type == 12) put(p + i + 2, u(rng));
+            const int at = type == 10 ? 80 : type == 11 ? 108 : 0;   // Q2_K and Q3_K keep their halves behind the codes
+            put(p + i + at, u(rng));
+            if (type == 12 || type == 10) put(p + i + at + 2, u(rng));
         }
     }
 }
@@ -74,9 +75,9 @@ static double time_graph(cudaGraphExec_t graph, cudaStream_t s, int n) {
 int main(int argc, char** argv) {
     const bool check = argc > 1 && !std::strcmp(argv[1], "--check");
     const int only = argc > 1 + check ? std::atoi(argv[1 + check]) : 0;
-    const int width = argc > 2 + check ? std::atoi(argv[2 + check]) : 0;
+    const int width = argc > 2 + check ? std::atoi(argv[2 + check]) : 0, down_only = argc > 3 + check ? std::atoi(argv[3 + check]) : 0;
+    auto flat_type = [](int t) { return t != 10 && t != 11 && t != 29; };
     setenv("STRATA_EXPERTS_FLAT", "1", 1);
-    setenv("STRATA_GU_NT512", "0", 1);
     cudaDeviceProp device;
     int dev;
     ck(cudaGetDevice(&dev));
@@ -106,12 +107,16 @@ int main(int argc, char** argv) {
     ck(cudaMemcpy(xq, x.data(), x.size(), cudaMemcpyHostToDevice));
     size_t bad = 0, total = 0;
     int cases = 0;
-    for (int gu : {21, 12, 16, 17, 18, 22, 29}) {
+    for (int gu : {21, 12, 16, 17, 18, 22, 29, 23, 11, 10}) {
         if (only && only != gu) continue;
-        for (int dn : {21, 12, 16, 17, 18, 22}) {
-            if ((gu == 12) != (dn == 12) || (!check && dn != (gu == 29 ? 21 : gu))) continue;
+        for (int dn : {21, 12, 16, 17, 18, 22, 23}) {
+            if (down_only && dn != down_only) continue;
+            // timed: each type with itself, and the pairs Q4_K_S has (23/23, 23/12, 12/23, 12/12, 11/23, 11/12, 10/23)
+            const bool q4ks = (gu == 23 || (gu >= 10 && gu <= 12)) && (dn == 23 || (dn == 12 && gu != 10));
+            if (!check && !q4ks && dn != (gu == 29 ? 21 : gu)) continue;
+            const bool whole = flat_type(gu) || gu == 29;   // both sides are flat; else the dispatcher mixes the two paths
             const auto L = K::native_expert_layout(gu, dn, N, FF);
-            std::vector<uint8_t> blobs((gu == 12 ? 8 : 38) * L.bytes);
+            std::vector<uint8_t> blobs(38 * L.bytes);
             for (size_t i = 0; i < blobs.size(); i += L.bytes) {
                 weights(&blobs[i], L.down_off, gu, L.gu_row / 8, rng);
                 weights(&blobs[i + L.down_off], L.bytes - L.down_off, dn, L.d_row / 2, rng);
@@ -120,7 +125,7 @@ int main(int argc, char** argv) {
             if (!check) for (size_t i = blobs.size(); i + blobs.size() <= (256u << 20); i += blobs.size())
                 ck(cudaMemcpy(pool + i, pool, blobs.size(), cudaMemcpyDeviceToDevice));
             for (int T : {1, 2, 3, 4, 6}) {
-                if ((width && T != width) || (gu == 12 && T != 1)) continue;
+                if (width && T != width) continue;
                 const Routes r(T);
                 const int cap = T * KTop;
                 ck(cudaMemcpy(table, &r, sizeof r, cudaMemcpyHostToDevice));
@@ -133,7 +138,7 @@ int main(int argc, char** argv) {
                 auto* hq = scratch + 3 * cap * FF * sizeof(float);
                 auto run = [&](bool flat, int phase, int copy) {
                     auto* gp = ptr + copy * r.count;
-                    if (flat && !check) {
+                    if (flat && !check && whole) {
                         if (!K::experts_flat(L, gp, table->start, &table->count, table->dst, table->tok, cap, cap, xq, hq, out, s, phase)) std::exit(3);
                         ck(cudaGetLastError());
                         return;
@@ -143,8 +148,8 @@ int main(int argc, char** argv) {
                 };
                 if (check) {
                     // Also call the candidate directly to catch a silent fallback in the device/type guard.
-                    if (!K::experts_flat(L, ptr, table->start, &table->count, table->dst, table->tok, cap, cap,
-                                         xq, hq, out, s, 0)) return 3;
+                    if (whole && !K::experts_flat(L, ptr, table->start, &table->count, table->dst, table->tok, cap, cap,
+                                                  xq, hq, out, s, 0)) return 3;
                     ck(cudaGetLastError());
                     const size_t hbytes = cap * FF / 32 * 36, ybytes = cap * N * sizeof(float);
                     std::vector<uint8_t> a(hbytes + ybytes), b(a.size());
@@ -166,7 +171,7 @@ int main(int argc, char** argv) {
                 run(false, 0, 0);
                 ck(cudaStreamSynchronize(s));
                 for (int phase : {1, 2, 0}) {
-                    if (phase == 2 && gu == 29) continue;
+                    if ((phase == 2 && gu == 29) || (phase && !whole)) continue;
                     size_t bytes = phase == 1 ? L.down_off * r.count : phase == 2 ? down : L.bytes * r.count;
                     std::printf("%2d/%2d T%d G%2d %s %8zu B", gu, dn, T, r.count, phase == 1 ? "GU" : phase == 2 ? "DN" : "GD", bytes);
                     for (bool hot : {false, true}) {

@@ -86,7 +86,7 @@ template<int T> struct IQ {
         return w;
     }
     struct D { int g[8]; };
-    __device__ static D decode(const W& w, const uint32_t* table) {
+    __device__ static D decode(const W& w, const uint32_t* table, int) {
         D d;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -153,6 +153,17 @@ template<int T> struct IQ {
     }
 };
 
+// IQ4_XS: the dense projections' decoder (mmvq_flat.cuh). Its 16 values are in the instructions, so nothing is staged.
+template<> struct IQ<23> {
+    static constexpr int S = IQ4XS::S, Masks = 0, Size = 1;
+    using W = IQ4XS::W;
+    using D = IQ4XS::D;
+    __device__ static W load(const uint8_t* row, int k) { return IQ4XS::wload(row, IQ4XS::woff(k / 8 * S, k & 7)); }
+    __device__ static D decode(const W& w, const uint32_t*, int p) { return IQ4XS::decode(w, p); }
+    __device__ static float dot(const W&, const D& codes, const IQ4XS::X& x, int) { return IQ4XS::dot(codes, x); }
+};
+template<int T> inline constexpr bool kStaged = T != 12 && T != 23 && T != 29;
+
 // R adjacent rows share one activation load, C entries share a decode.
 // Down uses both halves of the wave for independent IQ rows. Q4_K needs
 // all 32 lanes. Gate/up walks two IQ or four Q4_K chunks in lane order.
@@ -172,9 +183,15 @@ __device__ void rows(const uint8_t* w, const uint8_t* const (&x)[C], const uint3
             Q::W v[R];
 #pragma unroll
             for (int i = 0; i < R; ++i) v[i] = Q::wload(w + i * stride, wo);
-            auto u = Q::xdec(Q::xload(x[0], Q::xoff(b * 8, p)));
+            typename Q::X u[C];
 #pragma unroll
-            for (int i = 0; i < R; ++i) s[0][i] += Q::dot(Q::decode(v[i], p), u);
+            for (int j = 0; j < C; ++j) u[j] = Q::xdec(Q::xload(x[j], Q::xoff(b * 8, p)));
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                const auto d = Q::decode(v[i], p);
+#pragma unroll
+                for (int j = 0; j < C; ++j) s[j][i] += Q::dot(d, u[j]);
+            }
         } else {
             typename IQ<T>::W v[R];
 #pragma unroll
@@ -184,7 +201,7 @@ __device__ void rows(const uint8_t* w, const uint8_t* const (&x)[C], const uint3
             for (int j = 0; j < C; ++j) u[j] = IQ4XS::xdec(IQ4XS::xload(x[j], IQ4XS::xoff(k + l, 0)));
 #pragma unroll
             for (int i = 0; i < R; ++i) {
-                const auto codes = IQ<T>::decode(v[i], grid);
+                const auto codes = IQ<T>::decode(v[i], grid, l & 7);
 #pragma unroll
                 for (int j = 0; j < C; ++j) s[j][i] += IQ<T>::dot(v[i], codes, u[j], l & 7);
             }
@@ -204,7 +221,7 @@ __global__ void __launch_bounds__(NT) gate_up(Args a) {
     constexpr int stride = 8 * (T == 12 ? 144 : IQ<T>::S);
     __shared__ uint32_t table[T == 12 ? 1 : IQ<T>::Size];
     __shared__ float result[2][64];
-    if constexpr (T != 12 && T != 29) {
+    if constexpr (kStaged<T>) {
         IQ<T>::stage(table, tid, NT);
         sync_lds();
     }
@@ -242,7 +259,7 @@ __global__ void __launch_bounds__(NT) gate_up(Args a) {
         if (e + C < end) sync_lds();
     };
     int e = e0;
-    if constexpr (T != 12) for (; e + 1 < end; e += 2) tile.template operator()<2>(e);
+    for (; e + 1 < end; e += 2) tile.template operator()<2>(e);
     for (; e < end; ++e) tile.template operator()<1>(e);
 }
 
@@ -254,7 +271,7 @@ __global__ void __launch_bounds__(NT) down(Args a) {
     constexpr int width = T == 12 ? 32 : 16;
     constexpr int stride = 2 * (T == 12 ? 144 : IQ<T>::S);
     __shared__ uint32_t table[T == 12 ? 1 : IQ<T>::Size];
-    if constexpr (T != 12 && T != 29) {
+    if constexpr (kStaged<T>) {
         IQ<T>::stage(table, tid, NT);
         sync_lds();
     }
@@ -276,7 +293,7 @@ __global__ void __launch_bounds__(NT) down(Args a) {
         }
     };
     int e = a.start[g], end = a.start[g + 1];
-    if constexpr (T != 12) for (; e + 1 < end; e += 2) tile.template operator()<2>(e);
+    for (; e + 1 < end; e += 2) tile.template operator()<2>(e);
     for (; e < end; ++e) tile.template operator()<1>(e);
 }
 template<int T> void launch(Args a, int groups, cudaStream_t stream, bool gu) {
@@ -293,9 +310,8 @@ bool experts_flat(const NativeExpertLayout& L, const Ptr* ptr, const int* start,
                   const int* dst, const int* tok, int groups, int entries, const void* x, void* hq, float* out,
                   void* stream, int phase) {
     if (L.n_embd != 2048 || L.n_ff != 512 || L.gu_nib || L.had_block || L.tail_off) return false;
-    auto iq = [](int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; };
-    if (!(L.gu_type == 12 && L.d_type == 12 && entries == 8) &&
-        !((iq(L.gu_type) || L.gu_type == 29) && iq(L.d_type))) return false;
+    auto ok = [](int t) { return t == 12 || t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23; };
+    if ((phase != 2 && !ok(L.gu_type) && L.gu_type != 29) || (phase != 1 && !ok(L.d_type))) return false;
     // Check again when the calling thread switches cards.
     static thread_local int last = -1;
     int dev;
@@ -309,7 +325,7 @@ bool experts_flat(const NativeExpertLayout& L, const Ptr* ptr, const int* start,
     auto run = [&](int type, bool gu) {
 #define RUN(T) case T: launch<T>(a, groups, (cudaStream_t)stream, gu); break
         switch (type) {
-            RUN(12); RUN(16); RUN(17); RUN(18); RUN(21); RUN(22); RUN(29);
+            RUN(12); RUN(16); RUN(17); RUN(18); RUN(21); RUN(22); RUN(23); RUN(29);
         }
 #undef RUN
     };

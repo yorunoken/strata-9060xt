@@ -331,10 +331,7 @@ public:
 #endif
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
-    /// `fold` (STRATA_GDN_FOLD=1, a decode loop's commit): the GDN layers' kept rows are stashed and the next window's
-    /// first GDN steps run them into the state (bitwise the commit's state, gdnbench --parity); wait_commit runs them if
-    /// anything else comes first.  Without the switch, or where it does not apply, the plain commit.
-    bool commit(int n_keep, std::string& err, bool fold = false);
+    bool commit(int n_keep, std::string& err);
     /// Spec S2 (STRATA_UBTREE): commit the accepted tree path `path[0..n_keep-1]` (GDN + QSA KV/indexer + taps).
     bool commit_tree(const int32_t* path, int n_keep, std::string& err);
     /// R9700 (STRATA_R9700_Q4=1): commit an accepted T<=16 tree path `path[0..n_keep-1]`.
@@ -909,7 +906,6 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
-    bool capture_commit_graph(bool fold, cudaGraphExec_t& exec, std::string& err);   // the plain or the STRATA_GDN_FOLD graph
     bool capture_commit_tree(std::string& err);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     const cuda_provider::DeviceProviders* providers_ = nullptr;
@@ -1068,14 +1064,6 @@ private:
     void pcie_balance_window(int64_t steps, int G);
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
-    // STRATA_GDN_FOLD=1 (rx9060, opt-in): see commit(). The stash is in the arena (layer 0's pointers; fold_.h null: off).
-    strata::kernels::GdnFold fold_{};
-    cudaGraphExec_t commit_fold_exec_ = nullptr;   ///< the commit graph that stashes (null: not available here)
-    int64_t fold_layers_ = 0;                      ///< the GDN layers the stash covers (from layer 0)
-    bool fold_live_ = false;                       ///< a fold commit ran and no window has run its rows yet
-    bool fold_off_ = false;                        ///< batch slots took this verifier: no fold from then on
-    bool fold_window() const;                      ///< the single-slot window steps take the fold
-    bool fold_flush(std::string& err);             ///< the pending rows into the state, on cs_ (no wait)
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
 #ifdef STRATA_WITH_LOOP

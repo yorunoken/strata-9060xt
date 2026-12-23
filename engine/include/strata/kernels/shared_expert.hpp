@@ -56,9 +56,6 @@ struct RouterSharedCoopArgsR97 {
 };
 bool router_shared_coop_r97(const RouterSharedCoopArgsR97& a, int n_tok, void* stream);
 bool shared_expert_native_bf16_enabled();
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-bool fused_swiglu_q81_enabled();
-#endif
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 /// Whether the wide-window (T>=9) fused Q8_0 INT8-TC shared expert path is enabled on the active device.

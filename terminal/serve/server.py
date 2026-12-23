@@ -1179,6 +1179,14 @@ class StrataEngine:
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
+        if os.environ.get("STRATA_REQUIRE_RESIDENT_EXPERTS") == "1":
+            startup = start_log_text(log, log_start)
+            kept = re.search(r"^FileExpertSource: (\d+) of the prompt path's \d+ lendable slots", startup, re.M)
+            loan = re.search(r"^strata serve: the prompt path borrows (\d+) CUDA0 cache slots", startup, re.M)
+            covered = (kept and int(kept[1]) >= int(loan[1])) if loan else "the prompt path allocates its own buffers" in startup
+            if not covered or "strata generate: resident RAM mode:" not in startup:
+                self.close()
+                raise EngineDied("Could not confirm RAM coverage for all experts. Free RAM or lower --prefill and restart.")
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones

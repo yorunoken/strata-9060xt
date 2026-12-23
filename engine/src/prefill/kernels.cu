@@ -5633,7 +5633,13 @@ bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot
             eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
     } else {
 #if defined(__HIPCC__)
-        if (strata::core::r9700_pf_exact()) {
+#if defined(STRATA_RX9060_Q4)
+        // The HIP form of the kernel below sums the squares in another order: rs would differ in its last bit from the separate combine and write.
+        constexpr bool exact_sum = true;
+#else
+        const bool exact_sum = strata::core::r9700_pf_exact();
+#endif
+        if (exact_sum) {
             gr_write_norm_rs_exact_tok_kernel<true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
                 R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next,
                 eps, rs, xn16, xn16_lo, eff_ldx, f16img ? 1 : 0);

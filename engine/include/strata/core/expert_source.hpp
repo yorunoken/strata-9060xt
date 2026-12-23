@@ -976,9 +976,6 @@ public:
     /// refill reads them again).  The mappings stay; a later read faults the bytes in from the file.  Returns the bytes
     /// released (0: nothing, or not Linux).
     uint64_t drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep);
-#if defined(__linux__)
-    uint64_t populate_prompt_layer(int64_t layer, const std::function<bool(int64_t)>& needed) const;
-#endif
     /// Opt-in host page-cache eviction (STRATA_EVICT_VRAM_PAGE_CACHE=1|auto) for VRAM-resident expert
     /// byte ranges after GPU upload completes (adapted from the clean-room posix_fadvise(DONTNEED) pattern
     /// in MIT PcificLtd/perence flat_image.rs). Coalesces contiguous dropped byte spans per mapped file
@@ -1088,8 +1085,6 @@ public:
     // The bytes are the same bytes, so the output is the same.  `threads` = I/O threads (0: default 4).
     void set_io_prefetch(bool on, int threads);
     bool io_prefetch() const { return io_pf_; }
-    /// Whether the page cache holds an expert (four sampled pages a tensor; false where the OS cannot say).
-    bool page_cached(int64_t layer, int64_t expert) const { uint64_t n = 0; const uint64_t c = cached_bytes(layer, expert, n, false); return n > 0 && c >= n; }
     /// blob() hands out stage buffers it recycles (the GGUF in place, an unbuffered source, the I/O read-ahead): one
     /// thread at a time (STRATA_PIPED_CONCURRENT is off with such a source)
     bool stages_blobs() const { return staged(); }

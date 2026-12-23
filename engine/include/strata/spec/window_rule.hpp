@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
+#include <vector>
 
 #include "strata/execution/runtime_policy.hpp"
 namespace strata::spec {
@@ -25,6 +26,7 @@ struct WindowRuleIn {
     int start = 1;               ///< the width before any rule (CLI: cap; serve: cap with the MTP, 1 without)
     double spec_min_p = 0.0;     ///< --spec-min-p: stop at the first draft whose probability is below it (0: off)
     double draft_conf = 0.0;     ///< --draft-conf: DFlash2's window ends where the product of the probabilities falls below it (0: off)
+    const std::vector<double>* row_conf = nullptr;   ///< sampled DFlash2 drafts: df2_row_conf_env(), in place of draft_conf when not empty
     const float* dprob = nullptr;   ///< the drafts' probabilities, dprob[j] for draft j (the row j + 1 of the window)
 };
 
@@ -36,6 +38,41 @@ inline bool cost_window_applies(bool use_mtp, bool spec_cost, bool df2_active, b
 /// The MTP's q lists (STRATA_SPEC_PROB) are the proposal law only for candidates the MTP drew.
 inline bool mtp_q_applies(bool use_mtp, bool df2_active, bool mtp_prob, bool from_lookup, bool first_window, int mtp_rows) {
     return use_mtp && !df2_active && mtp_prob && !from_lookup && !first_window && mtp_rows > 1;
+}
+
+/// DFlash2's own q lists (core/df2_sample.hpp): sampled requests, only for candidates DFlash2 drew.
+inline bool df2_q_applies(bool df2_active, bool df2_prob, bool from_lookup, bool first_window, int rows) {
+    return df2_active && df2_prob && !from_lookup && !first_window && rows > 1;
+}
+
+/// How often a sampled DFlash2 draft is accepted when its row's largest probability is g: the drafter is over-confident between 0.6
+/// and 0.98.  9,700 judged rows (Swift Q4_K_S, temperature 1, stories and code at 25k tokens, two drafters; the draft's depth adds nothing).
+inline double df2_accept(double g) {
+    static constexpr double x[] = {0.0, 0.38, 0.45, 0.55, 0.65, 0.75, 0.85, 0.935, 0.98, 1.0};
+    static constexpr double y[] = {0.0, 0.355, 0.41, 0.51, 0.525, 0.575, 0.65, 0.765, 0.82, 0.945};
+    if (!(g > 0.0)) return 0.0;
+    for (int i = 1; i < 10; ++i)
+        if (g <= x[i]) return y[i - 1] + (y[i] - y[i - 1]) * (g - x[i - 1]) / (x[i] - x[i - 1]);
+    return y[9];
+}
+
+/// STRATA_DF2_ROW_CONF=a,b,...: draft j joins a sampled window while the product of df2_accept over drafts 1..j is at least the j-th
+/// number (the last one repeats).  A row pays when that chance beats tokens a ms x the row's own ms, and wide rows cost more.
+inline const std::vector<double>& df2_row_conf_env() {
+    static const std::vector<double> v = [] {
+        std::vector<double> r;
+        const char* e = std::getenv("STRATA_DF2_ROW_CONF");
+        while (e != nullptr && *e != '\0') {
+            char* end = nullptr;
+            const double d = std::strtod(e, &end);
+            if (end == e || !(d >= 0.0 && d <= 1.0)) return std::vector<double>{};
+            r.push_back(d);
+            e = *end == ',' ? end + 1 : end;
+            if (*end != ',' && *end != '\0') return std::vector<double>{};
+        }
+        return r;
+    }();
+    return v;
 }
 
 /// DFlash2 with a LONG suffix match: the lookup window is taken without a DFlash2 draft round.  The choice "lookup or DFlash2" needs the draft only to
@@ -126,7 +163,11 @@ inline int choose_window_with_cum_tau(const WindowRuleIn& in, float cum_tau) {
         T = 1;
         while (T < in.cap && in.dprob[T - 1] >= (float) in.spec_min_p) ++T;
     }
-    if (in.df2_active && in.draft_conf > 0.0 && in.dprob != nullptr) {   // DFlash2's own confidence: every draft so far holds
+    if (in.df2_active && in.row_conf != nullptr && !in.row_conf->empty() && in.dprob != nullptr) {
+        T = 1;
+        double chain = 1.0;
+        while (T < in.cap && (chain *= df2_accept((double) in.dprob[T - 1])) >= (*in.row_conf)[std::min<size_t>(T - 1, in.row_conf->size() - 1)]) ++T;
+    } else if (in.df2_active && in.draft_conf > 0.0 && in.dprob != nullptr) {   // DFlash2's own confidence: every draft so far holds
         T = 1;
         double chain = 1.0;
         while (T < in.cap && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;

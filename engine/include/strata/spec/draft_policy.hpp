@@ -344,6 +344,9 @@ public:
     void observe_probs(const float* p, int n_window_drafts, int accepted);
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
 
+    /// The drafter's most used window of at most `cap` rows (4 before any): what a round is priced at whose own width would tell the choice about its draws.
+    int usual_width(int cap) const;
+
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;

@@ -1,5 +1,8 @@
 # DFlash2 for Qwen4-35B-A3B on the RX 9060 XT: port scope (2026-12-10, no GPU, nothing downloaded)
 
+**Reopened on 2026-12-23** (NOTES.md "DFlash2 with sampled drafts"): every comparison up to then judged DFlash2's drafts by exact match, while the MTP's went through
+rejection sampling. `DRAFTER=dflash2` is an opt-in again from strata.rx72 on. The text below is the plan of 2026-12-10, kept as a record.
+
 User asked: "dflash2 not worth it? thought it was better than mtp", then "Yes, scope it".
 
 ## The drafter

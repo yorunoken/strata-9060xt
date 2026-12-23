@@ -19,6 +19,7 @@
 
 #include "strata/core/session.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
 #include "strata/core/green_ctx.hpp"
@@ -181,6 +182,11 @@ public:
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+    /// STRATA_SPEC_PROB=1 (HIP): a sampled request's drafts are drawn from the selector's distribution (core/df2_sample.hpp).  With prob() the
+    /// round's q lists are in spec_q() and `probs` holds each row's gate, its list's largest probability.  Call at every request's start.
+    void set_draft_sampling(const kernels::SamplerParams& sp);
+    bool prob() const { return prob_active_ && ndraft_ > 1; }
+    const int32_t* spec_q() const { return h_q_; }
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
     void enable_shared_head() {}
     static bool shared_head(Dflash2Drafter**, int, std::string&) { return true; }
@@ -343,6 +349,10 @@ private:
     int32_t* m_meta_ = nullptr;
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
     float* hp_out_ = nullptr;
+    float *h_pair_ = nullptr, *m_pair_ = nullptr;   ///< mapped: the selector's pair scores, then its candidate ids, then the round's q lists (set_draft_sampling)
+    int32_t* h_q_ = nullptr;
+    kernels::SamplerParams sampling_{};
+    bool prob_active_ = false;
     void *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};
     bool ring_bf16_ = false;        ///< CUDA sm_80+ BF16 KV ring (halves KV ring VRAM & bandwidth, bit-exact with TC attention)
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128

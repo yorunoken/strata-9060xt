@@ -3143,38 +3143,6 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
 #endif
 }
 
-#if defined(__linux__)
-// The native GGUF has one contiguous tensor per role per layer. Populate runs of consecutive
-// needed experts in each tensor, leaving the ordinary demand read as the fallback on any error.
-uint64_t FileExpertSource::populate_prompt_layer(int64_t l, const std::function<bool(int64_t)>& needed) const {
-    uint64_t populated = 0;
-#ifdef MADV_POPULATE_READ
-    const long page = sysconf(_SC_PAGESIZE);
-    if (l < 0 || l >= n_layers_ || page <= 0 || role_ptr_.empty() || unmapped_ || !direct_.empty()) return 0;
-    for (int r = 0; r < 3; ++r) {
-        const size_t i = (size_t) (3 * l + r);
-        const uint64_t per = role_bytes_[i];
-        if (per == 0 || !role_ptr_[i]) continue;
-        int64_t first = 0;
-        for (int64_t e = 0; e <= n_expert_; ++e) {
-            if (e < n_expert_ && needed(e)) continue;
-            if (e > first) {
-                const uintptr_t start = (uintptr_t) (role_ptr_[i] + first * per);
-                const uintptr_t aligned = start - start % page;
-                const size_t bytes = (size_t) ((e - first) * per);
-                if (madvise((void*) aligned, bytes + start - aligned, MADV_POPULATE_READ) != 0)
-                    return populated;
-                populated += bytes;
-            }
-            first = e + 1;
-        }
-    }
-#else
-    (void) l; (void) needed;
-#endif
-    return populated;
-}
-#endif
 uint64_t FileExpertSource::evict_vram_resident_page_cache(
     const std::function<bool(int64_t, int64_t)>& keep,
     uint64_t* coalesced_ranges_out) {

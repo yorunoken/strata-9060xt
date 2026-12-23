@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (828)
+## Switches you can turn on (824)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -212,7 +212,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HIP_ROUTER_OLD` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_HIP_WMMA_MIN_Q` | number | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_HOST_CORE` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
-| `STRATA_HOST_KEEP` | on / off | NVIDIA and AMD | - |
 | `STRATA_HOST_UNCACHED` | on / off | Intel Arc | - |
 | `STRATA_HY4_FLASH_GRAPHS` | on / off | NVIDIA and AMD | - |
 | `STRATA_HY4_FLASH_PHASES` | on / off | NVIDIA and AMD | - |
@@ -443,7 +442,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_LAUNCH_PERSIST` | on / off | NVIDIA and AMD | - |
 | `STRATA_LAUNCH_SPIN_US` | number | NVIDIA and AMD | - |
 | `STRATA_LAUNCH_YIELD` | on / off | NVIDIA and AMD | - |
-| `STRATA_LDS_DOWN_IQ2` | number | NVIDIA and AMD | - |
 | `STRATA_LEND_MIRROR` | text | Intel Arc | [INTEL_ARC.md](INTEL_ARC.md), [INTEL.md](INTEL.md) |
 | `STRATA_LM_HIP` | on / off | AMD | - |
 | `STRATA_LOGITS_DUMP` | on / off | NVIDIA and AMD, Intel Arc | [DETERMINISTIC.md](DETERMINISTIC.md), [KVA.md](KVA.md) |
@@ -763,8 +761,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SERVE_TERM_QUIT` | on / off | NVIDIA and AMD | - |
 | `STRATA_SHARED_KV_CELLS` | number | NVIDIA and AMD, Intel Arc | - |
 | `STRATA_SHARED_KV_POOL` | on / off | NVIDIA and AMD, Intel Arc | - |
-| `STRATA_SIDE_PF` | number | NVIDIA and AMD | - |
-| `STRATA_SIDE_PF_WAVES` | number | AMD | - |
 | `STRATA_SLOT_CKPT_CARRY_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_SLOT_CKPT_CHAIN_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_SLOT_GDN_ELASTIC` | text | NVIDIA | - |

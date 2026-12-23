@@ -1,5 +1,7 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/core/df2_sample.hpp"
+#include "strata/core/coupled_draft.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
@@ -210,6 +212,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     }
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
+    if (h_pair_) cudaFreeHost(h_pair_);
     if (cs_) cudaStreamDestroy(cs_);
     if (cs2_) cudaStreamDestroy(cs2_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
@@ -602,6 +605,14 @@ bool Dflash2Drafter::alloc(std::string& err) {
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
+#if defined(STRATA_USE_HIP)
+    if (spec_prob_env() && !h_pair_) {
+        if (!mapped((size_t) ((df2_pair_rows(kDrafts) + kDrafts) * kDf2Cand + kDrafts * kSpecQStride) * 4, &hd, &dd)) { err = "dflash2: mapped pair scores"; return false; }
+        h_pair_ = (float*) hd;
+        m_pair_ = (float*) dd;
+        h_q_ = (int32_t*) hd + (df2_pair_rows(kDrafts) + kDrafts) * kDf2Cand;
+    }
+#endif
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, (B + B_blk) * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
@@ -1232,6 +1243,10 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                    reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
                    rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
                    reinterpret_cast<float*>(topscratch_));
+        if (m_pair_ && ndraft_ > 1 && !tree_mode_) {   // for draft_finish's walk (the copy kernel serves both directions)
+            copy_i32_from_mapped(reinterpret_cast<int32_t*>(m_pair_), reinterpret_cast<const int32_t*>(topscratch_), df2_pair_rows(ndraft_) * kDf2Cand, cs);
+            copy_i32_from_mapped(reinterpret_cast<int32_t*>(m_pair_) + df2_pair_rows(kDrafts) * kDf2Cand, toptok_, ndraft_ * kDf2Cand, cs);
+        }
         if (tree_mode_) {
             cudaStream_t tcs = tree_fork ? cs2_ : cs;
             float* d_lzt = nullptr;
@@ -2815,6 +2830,11 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
         if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
     }
+    if (prob()) {
+        float gate[kDrafts];
+        df2_sample_walk(h_pair_, reinterpret_cast<const int32_t*>(h_pair_) + df2_pair_rows(kDrafts) * kDf2Cand, ndraft_, sampling_, s, drafts, gate, h_q_);
+        if (probs) std::copy_n(gate, ndraft_, probs);
+    }
     if (timing_) {
         float ms = 0;
         if (cudaEventElapsedTime(&ms, ev_a_, ev_b_) == cudaSuccess) ms_gpu += ms;
@@ -2824,6 +2844,11 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
+}
+
+void Dflash2Drafter::set_draft_sampling(const kernels::SamplerParams& sp) {
+    sampling_ = sp;
+    prob_active_ = h_pair_ && !tree_mode_ && !split_head_ && !sp.greedy && sp.temperature > 0.0f && sp.temperature >= spec_min_temp();
 }
 
 bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err) {

@@ -125,24 +125,9 @@ void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float*
                                    float eps, float* y, int h_k, int h_v, void* stream);
 /// Materialize the pending updates for all heads. Must be ordered on the same stream as recurrence calls.
 void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int h_v, void* stream);
-/// STRATA_GDN_FOLD (rx9060): the previous window's kept rows, which the commit graph stashed instead of running them into
-/// the state (gdn_fold_commit_layers).  Pointers of layer 0: layer l's h rows at h + l * n_max * conv_channels, its
-/// gate / beta rows at gate / beta + l * n_max * h_v, its pending count n[l] and arrival counter arrive[l] (both zero when
-/// nothing is pending).
-struct GdnFold {
-    float* h = nullptr;
-    float* gate = nullptr;
-    float* beta = nullptr;
-    int32_t* n = nullptr;
-    uint32_t* arrive = nullptr;
-};
-/// `fold` (one layer's GdnFold, only on a window's first token group: t_out_begin 0): the layer's pending rows run first,
-/// the state they give is written (what the commit would have written), then the window's rows as without it; the count
-/// is consumed (zeroed by the last block).  The same arithmetic in the same order as commit + step: bitwise.
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr,
-                         const GdnFold* fold = nullptr);
+                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
 /// Addition 2 Stage 3B: 64-CTA Cooperative GDN Mixer Mega-Kernel (conv + ab WMMA + 64-CU split-8 rec + out_norm+q8).
 void gdn_mixer_coop_init_r97();
 bool gdn_mixer_coop_r97(float* state, const float* conv_hist, const float* qkv, const float* conv_w,
@@ -159,23 +144,6 @@ bool gdn_mixer_coop_r97(float* state, const float* conv_hist, const float* qkv, 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
-/// STRATA_GDN_FOLD: gdn_commit_layers with the recurrence deferred - the conv histories are committed as there, the first
-/// *n_keep rows of every layer's h / gate / beta are copied to `fold` and its counts set to *n_keep.  The next window's
-/// gdn_step_norm_multi (given the layer's fold) or gdn_fold_flush_layers runs them.  Returns false (nothing launched)
-/// where gdn_commit_layers would, or when n_max is past kVerifyMaxT.
-bool gdn_fold_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
-                            const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
-                            int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep,
-                            const GdnFold& fold, void* stream);
-/// STRATA_GDN_FOLD: runs every layer's pending rows into its state with the commit's own kernel body, then zeroes the
-/// counts.  For the state's readers other than the window step (wait_commit, a commit that finds rows still pending).
-void gdn_fold_flush_layers(float* state, int64_t state_stride, const GdnFold& fold, int conv_channels, int h_k, int h_v,
-                           int n_max, int n_layers, void* stream);
-/// Explicit state grid for CUDA/HIP: zero uses the regular grid, a positive count uses persistent blocks.
-bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
-                       const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
-                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream,
-                       int blocks);
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
@@ -202,16 +170,6 @@ struct L2PrefetchSet {
     }
 };
 void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream);
-/// rx9060 (STRATA_SIDE_PF): asks the caches for a few ranges with s_prefetch_data and ends; nothing is read into registers or
-/// written.  gfx12 only, a no-op elsewhere.
-struct SidePrefetch {
-    static constexpr int kMax = 6;
-    const uint8_t* ptr[kMax] = {};
-    uint32_t bytes[kMax] = {};
-    int n = 0;
-    void add(const void* p, uint64_t b) { if (p != nullptr && b > 0 && n < kMax) { ptr[n] = (const uint8_t*) p; bytes[n++] = (uint32_t) b; } }
-};
-void side_prefetch(const SidePrefetch& set, void* stream);
 /// wait_flag_ge and copy_i32_from_mapped in ONE launch (143-amdk): thread 0 spins on *flag >= value, the block then
 /// copies dst[0, n) = src[0, n) (mapped host memory, volatile reads).  One kernel node fewer per layer: a dependent
 /// kernel costs ~2.4 us on a gfx1201 graph whatever it does.  n <= 128 * k for any k (a strided loop).

@@ -681,11 +681,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             if (stop_req()) { stopped = true; break; }
         }
-        // Account for restoring the borrowed expert slots in prefill, as in the engine benchmark.
-        if (e.pp_on && (mtp_live || e.fixed_hot)) {
-            e.pp_end();
-            CK(cudaStreamSynchronize(e.st));
-        }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();

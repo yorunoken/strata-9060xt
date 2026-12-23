@@ -585,6 +585,14 @@ double DraftPolicy::mtp_tokens(int t) const {
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
 }
 
+int DraftPolicy::usual_width(int cap) const {
+    cap = std::clamp(cap, 1, max_t_);
+    int best = 0;
+    for (int t = 1; t <= cap; ++t)
+        if (mtp_n_[t] > 0 && (best == 0 || mtp_n_[t] > mtp_n_[best])) best = t;
+    return best > 0 ? best : std::min(cap, 4);
+}
+
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pad_cap) const {
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);

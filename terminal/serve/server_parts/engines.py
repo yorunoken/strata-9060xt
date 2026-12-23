@@ -384,6 +384,8 @@ def experts_loading_words(args: list, size: str) -> str:
     if "--resident-experts" in args:
         return (f"loading the experts the GPU does not hold into RAM (of {size}) and locking part of them for the "
                 "GPU.")
+    if "--resident-cpu-experts" in args:
+        return f"loading experts into VRAM and system RAM ({size})."
     if "--mmap-experts" in args:
         return (f"mapping the experts from the model files ({size}, --mmap-experts): they are not loaded into RAM - "
                 "the OS file cache reads them as the GPU's expert cache fills and as requests need them.")

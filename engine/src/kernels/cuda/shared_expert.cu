@@ -217,8 +217,6 @@ void launch_sigmoid_scale_rows(float* out, const float* g, int n_embd, int n_tok
     }
 }
 
-}  // namespace
-
 bool fused_swiglu_q81_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_FUSED_SWIGLU_Q81");
@@ -226,6 +224,7 @@ bool fused_swiglu_q81_enabled() {
     }();
     return on;
 }
+}  // namespace
 
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
 namespace sh_w64_tc {

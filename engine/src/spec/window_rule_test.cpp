@@ -106,6 +106,22 @@ int main() {
         check(!mtp_q_applies(true, false, true, false, false, 1), "one row: no q");
         check(!mtp_q_applies(true, false, false, false, false, 4), "greedy / mode off: no q");
         check(!mtp_q_applies(false, false, true, false, false, 4), "no MTP: no q");
+        check(df2_q_applies(true, true, false, false, 4), "DFlash2 drew the window, sampled, probabilistic: its q attached");
+        check(!df2_q_applies(false, true, false, false, 4), "the MTP drew the window: no DFlash2 q");
+        check(!df2_q_applies(true, false, false, false, 4), "DFlash2, greedy or mode off: no q");
+        check(!df2_q_applies(true, true, true, false, 4), "DFlash2 beside a lookup window: no q");
+        check(!df2_q_applies(true, true, false, true, 4), "DFlash2, first window: no q");
+        check(!df2_q_applies(true, true, false, false, 1), "DFlash2, one row: no q");
+        const float pr[3] = {1.0f, 0.5f, 0.5f};
+        const std::vector<double> none, conf{0.15, 0.4, 0.3};
+        WindowRuleIn w;
+        w.draft_on = w.df2_active = true; w.cap = w.start = 4; w.draft_conf = 0.4; w.dprob = pr; w.row_conf = &none;
+        check(choose_window(w) == 3, "sampled DFlash2 without row thresholds: --draft-conf, 1.0 and 0.5 hold, 0.25 does not");
+        w.row_conf = &conf;
+        check(choose_window(w) == 3, "row thresholds: 0.945 and 0.43 hold, 0.20 does not");
+        w.cap = 2;
+        check(choose_window(w) == 2, "row thresholds: never past the cap");
+        check(df2_accept(0.0) == 0.0 && df2_accept(0.85) == 0.65 && df2_accept(1.0) == 0.945, "the acceptance curve");
     }
     {   // 4. Shadow-only DFlash2 lookup skip (STRATA_DF2_SHADOW_SKIP): preserves raw suffix (source==1) veto on edit_w64
         check(!skip_draft_for_shadow_lookup(true, 0, 8, 24, 12, 1), "shadow skip: raw suffix source=1 does not skip");
