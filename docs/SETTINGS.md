@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (824)
+## Switches you can turn on (825)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -104,6 +104,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_DF2_KV_FUSE` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_MAX_ACTIVE_SLOTS` | text | NVIDIA and AMD | - |
 | `STRATA_DF2_OVERLAP_CTX` | on / off | NVIDIA and AMD | - |
+| `STRATA_DF2_ROW_CONF` | number | NVIDIA and AMD | - |
 | `STRATA_DF2_SHORTLIST` | on / off | NVIDIA and AMD, Mac | - |
 | `STRATA_DF2_SHORTLIST_BASE` | number | NVIDIA and AMD | - |
 | `STRATA_DF2_SM120_GEMM` | on / off | NVIDIA and AMD | - |
@@ -704,7 +705,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_R9700_Q4_EXACT` | text | NVIDIA and AMD | - |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [AMD_HIP.md](AMD_HIP.md) |
-| `STRATA_RDNA23` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [QWEN4_35B.md](QWEN4_35B.md), [README.md](bench-results/2026-12-16-rdna23-rx-6900-xt/README.md) |
+| `STRATA_RDNA23` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [QWEN4_35B.md](QWEN4_35B.md), [README.md](bench-results/README.md) |
 | `STRATA_RDNA23_EXACT` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [QWEN4_35B.md](QWEN4_35B.md), [README.md](bench-results/2026-12-16-rdna23-rx-6900-xt/README.md) |
 | `STRATA_RDNA23_FORCE_7900_SHARE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_RDNA23_LOOKUP` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
@@ -841,28 +842,30 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_XTX_Q4` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_ZERO_COPY_COMBINE` | number | NVIDIA and AMD | - |
 
-## Switches that go back to earlier behaviour (308)
+## Switches that go back to earlier behaviour (311)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
 
 | Setting | Value | Applies to | Named in the engine since | Described in |
 |---|---|---|---|---|
-| `STRATA_A770_Q6_U16` | number | Intel Arc | - | - |
-| `STRATA_ADAPT_PROMPT_WARM` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_A770_Q6_U16` | number | Intel Arc | v0.2.37 | - |
+| `STRATA_ADAPT_PROMPT_WARM` | on / off | NVIDIA and AMD | v0.2.37 | - |
 | `STRATA_ADAPT_SIGNAL` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
-| `STRATA_ADAPT_ZERO_STALL` | on / off | NVIDIA and AMD, Intel Arc | - | - |
+| `STRATA_ADAPT_ZERO_STALL` | on / off | NVIDIA and AMD, Intel Arc | v0.2.37 | - |
 | `STRATA_ATTN_V3` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
-| `STRATA_BATCH_DF2_FUSED` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_BATCH_DF2_FUSED` | on / off | NVIDIA and AMD | v0.2.37 | - |
 | `STRATA_BATCH_GROUPS_AUTO` | number | Intel Arc | v0.2.16 | - |
 | `STRATA_BATCH_GROUPS_NV_SERIAL` | text | NVIDIA and AMD | v0.2.16 | [release-notes-0.2.7.md](release-notes-0.2.7.md), [release-notes-0.2.1.md](release-notes-0.2.1.md), [BATCHING.md](BATCHING.md) |
 | `STRATA_BATCH_MTP_SERIAL` | on / off | NVIDIA and AMD | v0.2.16 | [BATCHING.md](BATCHING.md) |
-| `STRATA_BMG_GGUF_DEV_I8` | on / off | Intel Arc | - | - |
-| `STRATA_BMG_MMVF_SG16` | on / off | Intel Arc | - | - |
-| `STRATA_BW_DEEP_SPEC` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_BMG_GGUF_DEV_I8` | on / off | Intel Arc | v0.2.37 | - |
+| `STRATA_BMG_GGUF_FUSED_GU` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_BMG_GGUF_KQ_PANELS` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_BMG_MMVF_SG16` | on / off | Intel Arc | v0.2.37 | - |
+| `STRATA_BW_DEEP_SPEC` | on / off | NVIDIA and AMD | v0.2.37 | - |
 | `STRATA_BW_Q4_DF2` | text | NVIDIA and AMD | v0.2.29 | - |
 | `STRATA_CONVERT_THREADS` | number | NVIDIA and AMD | v0.2.17 | - |
-| `STRATA_CPU_ZEN5` | number | CPU | - | - |
+| `STRATA_CPU_ZEN5` | number | CPU | v0.2.37 | - |
 | `STRATA_CUDA_ROUTER_OLD` | on / off | NVIDIA and AMD | v0.2.29 | - |
 | `STRATA_DEFAULTS` | text | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [MULTI_GPU.md](MULTI_GPU.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_DENSE_GEMM_ESIMD` | on / off | Intel Arc | v0.2.25 | - |
@@ -871,10 +874,10 @@ version made it the default.
 | `STRATA_DF2_ATTN_TC` | on / off | NVIDIA and AMD | v0.2.19 | - |
 | `STRATA_DF2_BF16_RING` | on / off | NVIDIA and AMD | v0.2.29 | - |
 | `STRATA_DF2_CTX_BATCH` | on / off | NVIDIA and AMD | v0.2.19 | - |
-| `STRATA_DF2_KV_BF16` | on / off | Intel Arc | - | - |
+| `STRATA_DF2_KV_BF16` | on / off | Intel Arc | v0.2.37 | - |
 | `STRATA_DOT_X4` | text | CPU | v0.2.21 | - |
 | `STRATA_EP_PREFILL` | number | Intel Arc | v0.2.30 | [INTEL.md](INTEL.md) |
-| `STRATA_ES_FAST` | on / off | Intel Arc | - | - |
+| `STRATA_ES_FAST` | on / off | Intel Arc | v0.2.37 | - |
 | `STRATA_EXPERT_I8` | text | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_FILE_TIER_IDLE` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_GFX1151_CHUNK` | text | AMD | v0.2.16 | [STRIX_HALO.md](STRIX_HALO.md), [release-notes-0.2.3.md](release-notes-0.2.3.md), [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md) |
@@ -1003,20 +1006,20 @@ version made it the default.
 | `STRATA_L32_TIER_GROUPED_OFF` | on / off | NVIDIA and AMD | v0.2.25 | - |
 | `STRATA_L32_W2_PACK` | number | NVIDIA and AMD | v0.2.25 | - |
 | `STRATA_LOOKUP_MAX_T` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
-| `STRATA_LOOP_VHEAD_ORDER` | on / off | NVIDIA and AMD | - | [LOOPED_ADAPTER.md](LOOPED_ADAPTER.md) |
+| `STRATA_LOOP_VHEAD_ORDER` | on / off | NVIDIA and AMD | v0.2.37 | [LOOPED_ADAPTER.md](LOOPED_ADAPTER.md) |
 | `STRATA_MEM_CREDIT_INACTIVE` | text | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_METAL_ARENA_FROM_AVAIL` | number | Mac | v0.2.28 | - |
-| `STRATA_METAL_DF2_CHAIN` | on / off | Mac | - | - |
-| `STRATA_METAL_DF2_OVERLAP` | number | Mac | - | - |
-| `STRATA_METAL_FQ8` | on / off | Mac | - | - |
+| `STRATA_METAL_DF2_CHAIN` | on / off | Mac | v0.2.37 | - |
+| `STRATA_METAL_DF2_OVERLAP` | number | Mac | v0.2.37 | - |
+| `STRATA_METAL_FQ8` | on / off | Mac | v0.2.37 | - |
 | `STRATA_METAL_LDB` | on / off | Mac | v0.2.16 | - |
-| `STRATA_METAL_MMA_DENSE` | on / off | Mac | - | - |
+| `STRATA_METAL_MMA_DENSE` | on / off | Mac | v0.2.37 | - |
 | `STRATA_METAL_MTP_OVERLAP` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_Q8` | on / off | Mac | v0.2.16 | [MAC.md](MAC.md) |
-| `STRATA_METAL_QSA_SCORE_T` | on / off | Mac | - | - |
-| `STRATA_METAL_SUFFIX` | on / off | Mac | - | - |
-| `STRATA_METAL_TOPK_SPLIT` | on / off | Mac | - | - |
-| `STRATA_METAL_VHEAD` | on / off | Mac | - | - |
+| `STRATA_METAL_QSA_SCORE_T` | on / off | Mac | v0.2.37 | - |
+| `STRATA_METAL_SUFFIX` | on / off | Mac | v0.2.37 | - |
+| `STRATA_METAL_TOPK_SPLIT` | on / off | Mac | v0.2.37 | - |
+| `STRATA_METAL_VHEAD` | on / off | Mac | v0.2.37 | - |
 | `STRATA_METAL_WRAP_PLE` | on / off | Mac | v0.2.16 | - |
 | `STRATA_MLA_MMA` | on / off | NVIDIA and AMD | v0.2.25 | - |
 | `STRATA_MMVQ_A2` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
@@ -1049,7 +1052,7 @@ version made it the default.
 | `STRATA_PF_SMALL_FUSED` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_PF_STAGED_FO` | on / off | NVIDIA and AMD | v0.2.16 | [STRIX_HALO.md](STRIX_HALO.md) |
 | `STRATA_PF_W16_CACHE_MIB` | on / off | NVIDIA and AMD | v0.2.16 | - |
-| `STRATA_PF_W8A8_CACHE` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_PF_W8A8_CACHE` | on / off | NVIDIA and AMD | v0.2.37 | - |
 | `STRATA_PF_XMX` | text | Intel Arc | v0.2.16 | [release-notes-0.2.0.md](release-notes-0.2.0.md), [INTEL.md](INTEL.md) |
 | `STRATA_PIPELINE_ADAPT_ASYNC` | number | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_PLE_AUTO_MMAP` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md) |
@@ -1059,13 +1062,13 @@ version made it the default.
 | `STRATA_PREFILL_TAIL_LOAN` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_PROMPT_ATTN_ESIMD` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
 | `STRATA_PROMPT_ATTN_OLD` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [OLDER_GPUS.md](OLDER_GPUS.md), [NVIDIA_V100.md](NVIDIA_V100.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
-| `STRATA_PROMPT_TOPK_SPLIT` | on / off | Mac | - | - |
-| `STRATA_PROMPT_V7` | on / off | Mac | - | - |
+| `STRATA_PROMPT_TOPK_SPLIT` | on / off | Mac | v0.2.37 | - |
+| `STRATA_PROMPT_V7` | on / off | Mac | v0.2.37 | - |
 | `STRATA_Q2_WARP` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_Q36_CHUNK` | number | NVIDIA and AMD | v0.2.16 | [QWEN36.md](QWEN36.md) |
 | `STRATA_Q36_KEEP_STAGING` | on / off | NVIDIA and AMD | v0.2.17 | - |
-| `STRATA_Q4S_DEC_SG16` | on / off | Intel Arc | - | - |
-| `STRATA_Q4S_I8_XMX` | on / off | Intel Arc | - | - |
+| `STRATA_Q4S_DEC_SG16` | on / off | Intel Arc | v0.2.37 | - |
+| `STRATA_Q4S_I8_XMX` | on / off | Intel Arc | v0.2.37 | - |
 | `STRATA_Q4S_PCIE_TIER` | on / off | NVIDIA and AMD | v0.2.32 | - |
 | `STRATA_Q4S_SWAP_FILE` | on / off | NVIDIA and AMD | v0.2.32 | - |
 | `STRATA_Q4S_TIER_LENT` | on / off | NVIDIA and AMD | v0.2.32 | - |
@@ -1097,7 +1100,7 @@ version made it the default.
 | `STRATA_Q4_TC_MIN_N` | number | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_TRUNK_1PASS` | number | Intel Arc | v0.2.28 | - |
 | `STRATA_QFUSE_HC_LOCAL` | text | NVIDIA and AMD | v0.2.16 | - |
-| `STRATA_QSA_DEC_FP16TC` | number | NVIDIA and AMD | - | - |
+| `STRATA_QSA_DEC_FP16TC` | number | NVIDIA and AMD | v0.2.37 | - |
 | `STRATA_QSA_EARLY_EXIT` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
 | `STRATA_QSA_FUSE_NR` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_QSA_SPLIT_FUSE_Q8` | on / off | NVIDIA and AMD | v0.2.32 | - |
@@ -1142,6 +1145,7 @@ version made it the default.
 | `STRATA_SYCL_Q2_WORD_EXPAND` | on / off | Intel Arc | v0.2.16 | - |
 | `STRATA_SYCL_QSA_CHUNK_DOWN` | on / off | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_QSA_VALUE8_K8_VEC` | on / off | Intel Arc | v0.2.16 | - |
+| `STRATA_SYCL_QWEN4_PROMPT_XMX` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_VMM` | on / off | Intel Arc | v0.2.30 | - |
 | `STRATA_SY_L0_V2` | on / off | Intel Arc | v0.2.28 | - |
 | `STRATA_TOPK_SAMPLE` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
@@ -1149,11 +1153,11 @@ version made it the default.
 | `STRATA_TOPK_STREAM` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_TQ_STAGE` | on / off | NVIDIA and AMD | v0.2.16 | [release-notes-0.2.2.md](release-notes-0.2.2.md), [GYRO.md](GYRO.md) |
 | `STRATA_UMA` | on / off | Intel Arc | v0.2.20 | [INTEL_ARC.md](INTEL_ARC.md), [INTEL.md](INTEL.md) |
-| `STRATA_UMA_LATE_MIB` | number | NVIDIA and AMD | - | [STRIX_HALO.md](STRIX_HALO.md) |
+| `STRATA_UMA_LATE_MIB` | number | NVIDIA and AMD | v0.2.37 | [STRIX_HALO.md](STRIX_HALO.md) |
 | `STRATA_UMA_PIN_CAP` | on / off | AMD | v0.2.16 | [BATCHING.md](BATCHING.md) |
 | `STRATA_UMA_PREFILL_BORROW` | on / off | Intel Arc | v0.2.30 | [INTEL_ARC.md](INTEL_ARC.md), [INTEL.md](INTEL.md) |
 | `STRATA_UMA_RESERVE_GIB` | on / off | NVIDIA and AMD | v0.2.16 | [STRIX_HALO.md](STRIX_HALO.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
-| `STRATA_WDDM_SHARED_RESERVE_MIB` | number | NVIDIA and AMD | v0.2.17 | - |
+| `STRATA_WDDM_SHARED_RESERVE_MIB` | on / off | NVIDIA and AMD | v0.2.17 | - |
 | `STRATA_WIN_L0_DIRECT_COPY` | on / off | Intel Arc | v0.2.30 | [INTEL.md](INTEL.md) |
 | `STRATA_XN_F16` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 
@@ -1164,14 +1168,13 @@ from 0.2.33 at 12-row windows. `STRATA_LOOKUP_MAX_T=0` leaves out the lookup win
 `STRATA_KQP_R9700` stays a switch you turn on: off by default in 0.2.34 (the release checks on the R9700 did not pass).
 `STRATA_KQP_B70` is on by default on a Windows Intel Arc Pro B70 for the K-quant GGUF tiers, only with an engine package that has the fix (`kqp_fix`).
 
-## Ling-3.2-Air options (29)
+## Ling-3.2-Air options (25)
 
 These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,
 except the thinking default (off) and the memory tier (chosen for your computer when you say `auto`).
 
 | Option | What it does | Kind | Status |
 |---|---|---|---|
-| `--thinking on/off` | whether Ling-3.2-Air thinks before it answers (reasoning_content); off by default, a request can ask the other way. Goes to the run config key `thinking`, not to the engine | launcher-flag | opt-in |
 | `--tier auto/A/B/C` | where the experts live: auto lets Strata choose from video memory, RAM and disk (the engine's planner, strata_control/ling32_fit.py); A all in video memory, B card + RAM, C card + RAM + SSD | launcher-flag | default |
 | `--vram-budget-gib N` | use at most N GiB of the card for the engine (default: what is free less 600 MiB) | launcher-flag | opt-in |
 | `--ram-budget-gib N` | let the engine hold at most N GiB of RAM (default: the available RAM less 6 GiB) | launcher-flag | opt-in |
@@ -1186,12 +1189,9 @@ except the thinking default (off) and the memory tier (chosen for your computer 
 | `--tc 16 --tc-moe 128 --graph --mla-kernel simt` | the NVIDIA (CUDA) fast path, passed explicitly so a start never depends on an engine default that may move; the engine drops --tc-moe and --graph itself in tiers B and C. AMD and Mac engines get their own sets (the next entries) | engine-flag | default |
 | `STRATA_LING32_SOURCE` | a base URL that holds the Ling-3.2-Air files (a model held as parts: parts+<base>; the model is not published; nothing is built in) | env | opt-in |
 | `STRATA_LING32_SHOW` | 1 lists Ling-3.2-Air in the model list without a source or a file (the tests use it); the release itself is the one word released in data/ling32-sources.json | env | research |
-| `--vision on/off/gpu/cpu` | pictures: on by default (the Vision shard Ling-3.2-Air-Vision.strata, 869 MB, is in the download set); off leaves the shard out; gpu / cpu name the picture encoder's device (the engine's --vision-device). A card of 24 GB or more reads on the card (about 1.6 GiB of its memory, freed when idle), a smaller one on the processor (about 1 GiB of RAM) | launcher-flag | default |
-| `--vision FILE` | the Vision shard the engine reads pictures with; setup writes it, serve takes it out when the engine does not say images=1 | engine-flag | default |
 | `--vision-device auto/cpu/gpu` | where the picture encoder runs (auto: the card from 24 GiB of device memory, the processor below); written only when --vision gpu/cpu is given | engine-flag | opt-in |
 | `--vision-max-pixels N` | big pictures are downscaled to about 1 megapixel (~1000 embeddings) on CPU-encoder backends: the CPU encoder's cost grows with the patches squared (a full-HD photo ~24 s, a 12 MP photo up to ~85 s on an M5 Max; 1 MP ~6 s). Setup writes it for the planned CPU encoder and serve adds it for SYCL and --vision-device cpu (or when the engine's --info --kv line says vision=cpu); a value the person gives wins. The Mac engine encodes on the GPU now (a full-HD photo 2 s instead of 22 s), so the Mac has no cap | engine-flag | default |
 | `--probe-cap` | asked once by setup on a Windows integrated GPU (Strix Halo): the engine allocates 1 GiB pieces until the driver refuses and frees them (a few seconds); the answer, gpu_alloc_cap_gib, is the cap the plan follows (card budget = min(free, cap - 4 GiB), RAM tier = available RAM - 9.5 GiB) | engine-flag | default |
-| `--mtp auto/on/off` | the MTP sidecar (Ling-3.2-Air-MTP.strata, in the default download set, MIT): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. auto (the default): the ENGINE decides at start whether the sidecar pays here (`--mtp-auto`): loaded when the whole model is on the card or in one memory pool, never in tier C, and in tier B only over a host-to-device link of 32 GB/s or more (it measures the link); the status line says which it chose. EXCEPT on a discrete card of 12 GB or less, where the file takes room the expert pool needs: off by default there, not downloaded, not counted by the planner. `--mtp on` forces it, `--mtp off` always turns it off | launcher-flag | default |
 | `ling32_mtp (run config key)` | the sidecar's path in the run config; serve makes `--mtp FILE` (forced) or `--mtp-auto FILE` (the engine decides) plus `--spec mtp --spec-adaptive` from it at the start. Not kept in the arguments, because Control reads `--mtp <folder>` as Flash-Next's draft layer | launcher-flag | default |
 | `ling32_mtp_mode (run config key)` | the word next to the sidecar's path: `auto` (the engine decides at start) or `on` (forced); no path = off | launcher-flag | default |
 | `ling32_plan_tier (run config key)` | the tier the launcher's plan gave: what `auto` does with an engine that cannot decide by itself (no mtp_auto=1 in its --info --kv line): the sidecar only in tier A or on one memory pool | launcher-flag | opt-in |
@@ -1210,15 +1210,15 @@ The engine flags named here are provisional until the engine's own list is final
 
 | Option | What it does | Kind | Status |
 |---|---|---|---|
-| `--effort off/low/high/xhigh` | how hard Qwen4-35B-A3B thinks before it answers (reasoning_content): high is the model's own default; low and xhigh think less and more, off answers at once. Goes to the run config key `effort` and, through qwen4_family.EFFORT_TEMPLATE_VALUE, to the config's reasoning_effort (the level of requests that name none; a request's own level wins). Not an engine flag | launcher-flag | default |
 | `--thinking on/off` | for Qwen4-35B-A3B the older on / off word for --effort: on is high, off is off (strata_control/qwen4_family.py effort_of) | launcher-flag | default |
+| `--vision on/off/gpu/cpu` | pictures for Qwen4-35B-A3B: on by default (the Vision shard Qwen4-35B-A3B-Vision.strata, 893 MB, is in the download set); off leaves the shard out. Only on an engine that says images=1 (serve starts without the reader and says so otherwise) | launcher-flag | default |
+| `--vision FILE` | the Vision shard of Qwen4-35B-A3B the engine reads pictures with (flag name in qwen4_family.ENGINE_FILE_FLAGS, provisional until Q4-CORE's CORE-API.md); serve takes it out when the engine does not say images=1 | engine-flag | default |
+| `--mtp auto/on/off` | the MTP sidecar of Qwen4-35B-A3B (Qwen4-35B-A3B-MTP.strata, 375 MB, in the default download set): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. auto (the default) lets the engine decide at start, on forces it, off leaves it out | launcher-flag | default |
+| `--effort off/low/high/xhigh` | how hard Qwen4-35B-A3B thinks before it answers (reasoning_content): high is the model's own default; low and xhigh think less and more, off answers at once. Goes to the run config key `effort` and, through qwen4_family.EFFORT_TEMPLATE_VALUE, to the config's reasoning_effort (the level of requests that name none; a request's own level wins). Not an engine flag | launcher-flag | default |
 | `--loop on/off` | COMING SOON (not in this release: Loop stays off per model source and graphics-card make until the engine support lands, qwen4_family.LOOP_READY). Qwen4-35B-A3B Loop adapter (2 steps): Looped transformer loops over each word twice. Performance will be slower but the quality of response will be higher with much less thinking (the Loop file is strata_dual_coda_loop_v1 with bypass_effort_off: no effect while Effort is Off). Strata's own builds only. On downloads the Loop file (Qwen4-35B-A3B-Loop.safetensors, 147 MB) and counts it in the memory plan; off leaves it out of the download and the plan | launcher-flag | opt-in |
 | `--ple q4/q8` | the PLE n-gram table of Qwen4-35B-A3B: Q4 (Qwen4-35B-A3B-PLE-Q4.gguf, 11.5 GB) or Q8_0 (21.8 GB, more exact). Nothing said: the fit rule of strata_control/qwen4_fit.py (Q8_0 only when the RAM also holds it) | launcher-flag | default |
 | `--model Compact/Balanced/Ultra/UD-Q4_K_XL` | the build of Qwen4-35B-A3B: Compact for a 12 to 16 GB card, Balanced for 24 GB, Ultra for 32 GB or more (qwen4_fit.VRAM_BUILDS, one table; a Mac or Spark pool takes the biggest that fits); the fourth build UD-Q4_K_XL is Unsloth's GGUF (community-supported, the same engine, shard 2 holds the PLE table so --ple is not used), listed next to the three and never recommended by the rule | launcher-flag | default |
 | `--model GSQ-RCO-IQ2_S/GSQ-RCO-IQ3_XXS/GSQ-RCO-IQ3_S` | ISTA-DASLab's GSQ-RCO GGUFs of Qwen4-35B-A3B (2.75, 3.25 and 3.50 bits per weight; community-supported, the same engine, never recommended by the rule): their own draft layer is the block blk.40 inside the file (no download, 576 MiB on the card), shard 2 is the Q8_0 PLE table; offered on NVIDIA and AMD cards with engine 0.1.76 or newer only, hidden on a Mac and on Intel Arc; the Control's --spec 3 is unchanged (PR #8499 measured 3 best of 2, 3, 4 on one R9700) | launcher-flag | opt-in |
-| `--mtp auto/on/off` | the MTP sidecar of Qwen4-35B-A3B (Qwen4-35B-A3B-MTP.strata, 375 MB, in the default download set): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. auto (the default) lets the engine decide at start, on forces it, off leaves it out | launcher-flag | default |
-| `--vision on/off/gpu/cpu` | pictures for Qwen4-35B-A3B: on by default (the Vision shard Qwen4-35B-A3B-Vision.strata, 893 MB, is in the download set); off leaves the shard out. Only on an engine that says images=1 (serve starts without the reader and says so otherwise) | launcher-flag | default |
-| `--vision FILE` | the Vision shard of Qwen4-35B-A3B the engine reads pictures with (flag name in qwen4_family.ENGINE_FILE_FLAGS, provisional until Q4-CORE's CORE-API.md); serve takes it out when the engine does not say images=1 | engine-flag | default |
 | `--native FILE --ple-gguf FILE (engine)` | how the engine is handed the Qwen4-35B-A3B model (.strata) and its PLE table (.gguf): one table, qwen4_family.ENGINE_FILE_FLAGS, provisional until Q4-CORE's CORE-API.md | engine-flag | default |
 | `--loop-adapter FILE --loop-passes 2 --loop-coda universal/compact (engine)` | Per model source and graphics-card make (qwen4_family.LOOP_READY: Strata builds on NVIDIA, AMD and Mac; the Unsloth UD-Q4_K_XL build on NVIDIA and Mac, coming on AMD). The Loop file, 2 passes and the coda (compact only for the Compact build, universal for Balanced, Ultra and UD-Q4_K_XL), never --loop-direct-t1 (the server's own option, made from the config key), made from the run config key `qwen4_loop` at the start (only when Loop is on; off passes nothing) | engine-flag | opt-in |
 | `STRATA_QWEN4_SOURCE` | a base URL that holds the Qwen4-35B-A3B files (a source set by hand comes first; the shipped list is the public Hugging Face repo and its two ModelScope copies, www.modelscope.ai and www.modelscope.cn, in the order of the Download source setting; `released` is true in data/qwen4-sources.json since 0.2.26) | env | opt-in |
