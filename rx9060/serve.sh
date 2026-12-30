@@ -126,8 +126,16 @@ cfg = {"exe": exe, "args": args, "cwd": ctrl, "tokenizer": f"{pack}/tokenizer",
        "backend": "hip", "gpu": 0}
 if vision == "1":
     vis = os.environ.get("VISION_CPU_EXE") or vis
+    # VISION_MAX_TOKENS: the most picture tokens a picture may take (one token is 32x32 pixels; the reader scales a bigger
+    # picture down, keeping its proportions). Default 2048, about 1080p; less reads faster and keeps less detail.
+    try:
+        max_tokens = int(os.environ.get("VISION_MAX_TOKENS") or 2048)
+    except ValueError:
+        max_tokens = 0
+    if max_tokens < 64:
+        sys.exit(f"qwen4: VISION_MAX_TOKENS={os.environ.get('VISION_MAX_TOKENS')!r} is not a number of picture tokens (64 or more; default 2048)")
     cfg["vision"] = {"exe": vis, "mmproj": f"{m}/mmproj-BF16.gguf", "model": trunk, "gpu": False,
-                     "max_tokens": 2048, "threads": 6}
+                     "max_tokens": max_tokens, "threads": 6}
     if os.environ.get("VISION_GPU") == "1":   # big pictures: the GPU reader, in VRAM the expert cache lends for the encode only (needs --vram-elastic)
         cfg["vision"].update(exe=os.environ.get("VISION_GPU_EXE") or vis + "-hip", cpu_exe=vis, gpu=True, elastic=True, elastic_release=True,
                              elastic_mib=int(args[args.index("--vram-reserve-mib") + 1]) + 1664,   # the engine counts from 0, and the start's reserve covers the desktop ROCm does not see
