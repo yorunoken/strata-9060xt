@@ -1,6 +1,6 @@
 """Bench client for Strata's server. Timings come from the engine log's per-request line.
 usage: sbench.py PORT OUT LABEL SUITE...
-suites: turns (agent turns: short tool results on a 60k chat) | cold43 (fixed 43.6k first and warm) | oversize (a chat over the RAM park budget, a side request, its next turn) | cold16 (16k logits) | single16 (one 16384-token GPU chunk) | smoke | vision (VISION=1) | refuse | codexnew (the two newest Codex rollouts as new chats) | deep (DEEP=250000) | kl (klsrv.py first-token logprobs) | edit (whole-file code edits) | patch (the same as apply_patch diffs) | cold (COLD="4096 16384 30000", llama.cpp src/*.cpp as in qwen4-bench) | decode (REPS=2, 320 tokens, thinking off) | think (REPS=2, 1500 tokens, thinking on, default sampling) | betel (Betelgeuse's copy prompts, raw: batch127.sh's server copy only)
+suites: turns (agent turns: short tool results on a 60k chat) | agent (a pi session of the user replayed, its replies written anew) | cold43 (fixed 43.6k first and warm) | oversize (a chat over the RAM park budget, a side request, its next turn) | cold16 (16k logits) | single16 (one 16384-token GPU chunk) | smoke | vision (VISION=1) | refuse | codexnew (the two newest Codex rollouts as new chats) | deep (DEEP=250000) | kl (klsrv.py first-token logprobs) | edit (whole-file code edits) | patch (the same as apply_patch diffs) | cold (COLD="4096 16384 30000", llama.cpp src/*.cpp as in qwen4-bench) | decode (REPS=2, 320 tokens, thinking off) | think (REPS=2, 1500 tokens, thinking on, default sampling) | betel (Betelgeuse's copy prompts, raw: batch127.sh's server copy only)
 One JSON line per request goes to OUT/requests.jsonl."""
 import glob, http.client, json, os, re, secrets, subprocess, sys, time
 from pathlib import Path
@@ -350,6 +350,61 @@ def suite_turns():
             r = chat("turns", f"t{n}#{rep}", None, 16, msgs=msgs, extra={"logprobs": True, "top_logprobs": 20})
             lps.append(r.get("_lp") or {})
     json.dump(lps, open(os.path.join(out, "turns.json"), "w"))
+
+
+def pi_messages(path):
+    """A pi session as the requests pi sends: OpenAI messages, the tool list, and the reply tokens of each assistant message (index -> tokens)."""
+    msgs, tools, replies = [], [], {}
+    for line in open(path):
+        o = json.loads(line); m = o.get("message")
+        if o.get("type") != "message" or not m:
+            continue
+        for t in m.get("toolsAdded") or []:
+            tools.append({"type": "function", "function": {k: t[k] for k in ("name", "description", "parameters")}})
+        parts = m["content"] if isinstance(m["content"], list) else [{"type": "text", "text": m["content"]}]
+        text = "\n".join(p["text"] if p["type"] == "text" else "[picture]" for p in parts if p["type"] in ("text", "image"))
+        if m["role"] == "toolResult":
+            msgs.append({"role": "tool", "tool_call_id": m["toolCallId"], "content": text})
+        elif m["role"] == "assistant":
+            calls = [{"id": p["id"], "type": "function", "function": {"name": p["name"], "arguments": json.dumps(p["arguments"])}}
+                     for p in parts if p["type"] == "toolCall"]
+            think = "\n".join(p["thinking"] for p in parts if p["type"] == "thinking")
+            if not (text or calls):
+                continue   # a stopped reply
+            replies[len(msgs)] = (m.get("usage") or {}).get("output", 0)
+            msgs.append({"role": "assistant", "content": text, **({"reasoning_content": think} if think else {}), **({"tool_calls": calls} if calls else {})})
+        else:
+            msgs.append({"role": m["role"], "content": text})
+    return msgs, tools, replies
+
+
+def suite_agent():
+    """The user's own agent chats: a pi session (AGENT_SESSION, default the newest with 50 replies or more) replayed with its tools, and
+    AGENT_N of its replies written anew at the server's sampling (AGENT_MAX tokens at most), the chat growing between them. AGENT_CTX
+    is the range of the chat in characters. Decode speed is the measurement: real agent text takes more drafts than stories do."""
+    path = os.environ.get("AGENT_SESSION")
+    if not path:
+        for path in sorted(glob.glob(os.path.expanduser("~/.pi/agent/sessions/*/*.jsonl")), key=os.path.getmtime, reverse=True):
+            if len(pi_messages(path)[2]) >= 50:
+                break
+    msgs, tools, replies = pi_messages(path)
+    lo, hi = map(int, os.environ.get("AGENT_CTX", "60000 170000").split())
+    size, cuts = 0, []
+    for i, m in enumerate(msgs):
+        if i in replies and lo <= size <= hi and replies[i] >= 150:
+            cuts.append(i)
+        size += len(m["content"]) + len(json.dumps(m.get("tool_calls", "")))
+    n = min(int(os.environ.get("AGENT_N", 10)), len(cuts))
+    cuts = [cuts[k * len(cuts) // n] for k in range(n)]
+    if "AGENT_DRY" in os.environ:
+        print(os.path.basename(path)[:19], len(msgs), "messages", len(tools), "tools", size, "characters; replies written anew at", cuts)
+        return
+    recs = [chat("agent", f"a{i}", None, int(os.environ.get("AGENT_MAX", 350)), think=True, msgs=msgs[:i], extra={"tools": tools, "seed": 100 + i})
+            for i in cuts]
+    gen, ms = sum(r["gen"] for r in recs), sum(r["gen_ms"] for r in recs)
+    acc = sum(int(r["drafts"].split("/")[0]) for r in recs)
+    print(f"agent total: {gen} tokens {1000 * gen / ms:.1f} t/s, {gen / (gen - acc):.3f} tokens a window, {ms / (gen - acc):.2f} ms a window, "
+          f"prompts {recs[0].get('prompt')} to {recs[-1].get('prompt')} tokens", flush=True)
 
 
 def suite_swap():

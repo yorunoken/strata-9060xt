@@ -8,6 +8,8 @@ history, so the next prompt left the conversation cache at that turn and the who
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import unittest
@@ -110,8 +112,10 @@ class RestoreReasoningSameAnswer(unittest.TestCase):
         u = lambda s: {"role": "user", "content": s}
         ok = {"role": "assistant", "content": "ok"}
         self.chat([u("question x")])   # this reply's thinking is remembered with "question x" before it
-        prompt = self.chat([u("question y"), ok, u("question z")])   # an "ok" that no reply here wrote
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            prompt = self.chat([u("question y"), ok, u("question z")])   # an "ok" that no reply here wrote
         self.assertNotIn("plan", prompt)
+        self.assertIn("the message before it is not the one it was written after", log.getvalue())
 
 
 class RestoreReasoningToolCall(unittest.TestCase):

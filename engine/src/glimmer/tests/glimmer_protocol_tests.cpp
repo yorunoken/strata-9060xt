@@ -2,13 +2,17 @@
 // Pure host unit tests for Muse-Glimmer wire protocol, BYIELD handling, multimodal prefix cache
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
+#include "glimmer_prefix_store.hpp"
 #include "glimmer_protocol.hpp"
+#include "glimmer_spec_sample.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -197,6 +201,210 @@ void test_dflash_rollback_and_swa_ring_policy() {
     std::printf("[PASS] test_dflash_rollback_and_swa_ring_policy\n");
 }
 
+void test_prefix_store() {
+    constexpr int B = PrefixStore::kBlock;
+    std::vector<std::vector<char>> mem;
+    auto make = [&mem](size_t slabs) {
+        PrefixStore s;
+        s.configure(slabs, 1, 2048, [&mem]() -> void* { mem.emplace_back(1); return mem.back().data(); });
+        return s;
+    };
+    auto text = [](int n, int seed) {
+        std::vector<int32_t> v(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) v[static_cast<size_t>(i)] = seed * 1000003 + i;
+        return v;
+    };
+    auto join = [](std::vector<int32_t> a, const std::vector<int32_t>& b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    // What the engine does with one request: find, then keep every whole block, the anchors and the tail.
+    auto run = [](PrefixStore& s, const std::vector<int32_t>& ids) {
+        const auto keys = PrefixStore::chain(ids);
+        const auto hit = s.find(ids, keys, static_cast<int>(ids.size()) - 1);
+        const int n = static_cast<int>(keys.size());
+        for (int i = 0; i < n; ++i) (void)s.add_global(ids, keys, i);
+        auto window = [&](int pos, bool anchor) {
+            for (int i = s.first_window_block(pos); i < pos / B; ++i) (void)s.add_window(ids, keys, i, 5, anchor);
+        };
+        for (int d = hit.pos / B + 1; d <= n; ++d) {
+            if (PrefixStore::is_anchor_pos(d * B) || d * B == hit.depth) window(d * B, true);
+        }
+        window(n * B, false);
+        s.drop_old_tails(ids, keys, s.first_window_block(n * B));
+        return hit;
+    };
+
+    // Two chats with the same 18,700-token start: the second resumes at the last anchor and marks where they part, the
+    // third resumes there.
+    const auto intro = text(18700, 1);
+    PrefixStore s = make(4000);
+    CHECK(run(s, join(intro, text(900, 2))).pos == 0, "nothing kept yet");
+    auto h = run(s, join(intro, text(900, 3)));
+    CHECK(h.pos == 16384 && h.depth == 18 * B, "second chat resumes at the anchor, knows 18 blocks");
+    h = run(s, join(intro, text(900, 4)));
+    CHECK(h.pos == 18 * B, "third chat resumes where the first two parted");
+
+    // The same chat, longer: resumes at its tail; the tail before it is given back.
+    auto chat = join(intro, text(5000, 5));
+    (void)run(s, chat);
+    chat = join(chat, text(3000, 6));
+    CHECK(run(s, chat).pos == 23 * B, "a longer chat resumes at its last tail");
+    const auto keys = PrefixStore::chain(chat);
+    CHECK(s.get(chat, keys, 21)->window.empty(), "the older tail is gone");
+    CHECK(!s.get(chat, keys, 15)->window.empty(), "the anchor stays");
+    CHECK(run(s, std::vector<int32_t>(chat.begin(), chat.begin() + 1024)).pos == 0, "one token is always left to read");
+
+    // Equal keys are not enough: the tokens must be equal too.
+    auto other = chat;
+    other[5] += 1;
+    CHECK(s.get(other, keys, 0) == nullptr, "a block with other tokens is not used");
+
+    // A small budget: old chats go first, a chat never loses a block before the ones after it.
+    PrefixStore small = make(60);
+    const auto a = text(12000, 7), b = text(12000, 8), c = text(12000, 9);
+    (void)run(small, a);
+    (void)run(small, b);
+    (void)run(small, a);
+    (void)run(small, c);
+    CHECK(small.slabs_allocated() <= 60, "within the budget");
+    CHECK(run(small, c).pos == 11 * B, "the newest chat is whole");
+    CHECK(run(small, b).pos < 11 * B, "the oldest chat made room");
+    for (int seed = 10; seed < 60; ++seed) {
+        const auto ids = text(3000 + 577 * (seed % 17), seed % 9);
+        (void)run(small, ids);
+        const auto k = PrefixStore::chain(ids);
+        bool gap = false, broken = false;
+        for (int i = 0; i < static_cast<int>(k.size()); ++i) {
+            const bool have = small.get(ids, k, i) != nullptr;
+            broken = broken || (have && gap);
+            gap = gap || !have;
+        }
+        CHECK(!broken && small.slabs_allocated() <= 60, "no block without the ones before it");
+    }
+
+    // No memory to spare: nothing is kept, nothing breaks.
+    PrefixStore none;
+    none.configure(100, 1, 2048, []() -> void* { return nullptr; });
+    CHECK(run(none, a).pos == 0 && run(none, a).pos == 0, "works without memory");
+    std::printf("[PASS] test_prefix_store\n");
+}
+
+// Sampled drafts: whatever the drafter proposes, the text must have the distribution of the model alone.
+void test_sampled_drafts() {
+    struct Cand { float score; int32_t id; };
+    constexpr int V = 6, W = 4, TRIALS = 400000;
+    std::mt19937_64 rng(7);
+    using Rows = std::vector<std::vector<Cand>>;  // [last two tokens] -> 64 candidates, best first
+    auto table = [&](double spread, int support) {
+        Rows t(V * V, std::vector<Cand>(64, Cand{0.0f, -1}));
+        for (auto& row : t) {
+            for (int i = 0; i < V; ++i) row[static_cast<size_t>(i)] = {static_cast<float>(spread * unit_draw(rng)), i};
+            std::sort(row.begin(), row.begin() + V, [](const Cand& a, const Cand& b) { return a.score > b.score; });
+            for (int i = support; i < V; ++i) row[static_cast<size_t>(i)].id = -1;
+        }
+        return t;
+    };
+    const Rows model = table(4.0, V), other = table(4.0, 4);
+
+    const Cand three[] = {{2.0f, 5}, {1.0f, 3}, {0.0f, 4}};
+    TargetDist d;
+    filter_candidates(three, 3, SampleFilter{1.0, 64, 1.0, 0.0}, d);
+    CHECK(d.n == 3 && std::fabs(d.prob(5) - 0.66524096) < 1e-7 && d.prob(1) == 0.0, "softmax");
+    filter_candidates(three, 3, SampleFilter{1.0, 64, 0.9, 0.0}, d);
+    CHECK(d.n == 2 && std::fabs(d.prob(5) - 0.73105858) < 1e-7, "top_p keeps the token that crosses it");
+    filter_candidates(three, 3, SampleFilter{0.5, 64, 1.0, 0.1}, d);
+    CHECK(d.n == 2 && std::fabs(d.prob(5) - 0.88079708) < 1e-7, "min_p after the temperature");
+    filter_candidates(three, 3, SampleFilter{1.0, 1, 1.0, 0.0}, d);
+    CHECK(d.n == 1 && d.prob(5) == 1.0, "top_k");
+
+    enum Mode { Sampled, Copied, BestJudgedAsDrawn };
+    // chi2 of the first three tokens against the model's own joint distribution, and the drafts kept per round.
+    auto run = [&](const Rows& drafter, const SampleFilter& f, Mode mode, double& kept_mean) {
+        std::vector<double> expect(V * V * V, 0.0), seen(V * V * V, 0.0);
+        std::vector<TargetDist> pd(V * V);
+        std::vector<DraftDist> qd(V * V);
+        for (int c = 0; c < V * V; ++c) {
+            filter_candidates(model[static_cast<size_t>(c)].data(), 64, f, pd[static_cast<size_t>(c)]);
+            filter_candidates(drafter[static_cast<size_t>(c)].data(), 16, f, qd[static_cast<size_t>(c)]);
+        }
+        for (int a = 0; a < V; ++a) for (int b = 0; b < V; ++b) for (int c = 0; c < V; ++c)
+            expect[static_cast<size_t>((a * V + b) * V + c)] =
+                pd[0].prob(a) * pd[static_cast<size_t>(a)].prob(b) * pd[static_cast<size_t>(a * V + b)].prob(c);
+        double kept = 0.0, rounds = 0.0;
+        for (int t = 0; t < TRIALS; ++t) {
+            std::vector<int32_t> text = {0, 0};
+            while (text.size() < 5) {
+                int32_t draft[W], next = -1;
+                DraftDist q[W - 1];
+                Cand rows[W * 64];
+                int before = text[text.size() - 2], last = text.back();
+                draft[0] = last;
+                for (int i = 0; i < W; ++i) {
+                    const auto ctx = static_cast<size_t>(before * V + last);
+                    std::copy(model[ctx].begin(), model[ctx].end(), rows + i * 64);
+                    if (i == W - 1) break;
+                    q[i] = qd[ctx];
+                    draft[i + 1] = mode == Copied ? (last + 1) % V : mode == Sampled ? draw_token(q[i], rng) : q[i].id[0];
+                    before = last;
+                    last = draft[i + 1];
+                }
+                const int n = verify_block(rows, W, draft, mode == Copied ? nullptr : q, f, rng, next);
+                for (int i = 0; i < n; ++i) text.push_back(draft[i + 1]);
+                text.push_back(next);
+                kept += n;
+                rounds += 1.0;
+            }
+            seen[static_cast<size_t>((text[2] * V + text[3]) * V + text[4])] += 1.0;
+        }
+        kept_mean = kept / rounds;
+        double chi2 = 0.0;
+        for (size_t i = 0; i < seen.size(); ++i) {
+            const double e = expect[i] * TRIALS;
+            if (e > 0.0) chi2 += (seen[i] - e) * (seen[i] - e) / e;
+            else if (seen[i] > 0.0) chi2 += 1e9;
+        }
+        return chi2;
+    };
+    // 215 degrees of freedom: 300 is passed by chance once in 10,000 runs, and the seed is fixed.
+    const SampleFilter plain{1.0, 64, 1.0, 0.0}, cut{0.8, 64, 0.9, 0.02};
+    double kept = 0.0;
+    double chi2 = run(other, plain, Sampled, kept);
+    CHECK(chi2 < 300.0, "drafts from another distribution");
+    std::printf("  other drafter: chi2 %.0f, %.2f of 3 kept\n", chi2, kept);
+    chi2 = run(other, cut, Sampled, kept);
+    CHECK(chi2 < 300.0, "with temperature, top_p and min_p");
+    std::printf("  with filters:  chi2 %.0f, %.2f of 3 kept\n", chi2, kept);
+    chi2 = run(model, plain, Sampled, kept);
+    CHECK(chi2 < 300.0 && kept > 2.999, "a drafter equal to the model keeps everything");
+    chi2 = run(other, plain, Copied, kept);
+    CHECK(chi2 < 300.0, "copied text");
+    std::printf("  copied text:   chi2 %.0f, %.2f of 3 kept\n", chi2, kept);
+    chi2 = run(other, plain, BestJudgedAsDrawn, kept);
+    CHECK(chi2 > 1000.0, "the test sees best guesses judged as if they were drawn");
+
+    // The chain draws from the distributions it reports, and the token before shifts the scores of the next.
+    const uint16_t one = 0x3f80;  // 1.0 as BF16
+    const std::vector<uint16_t> pred = {one, 0, 0, one}, succ = {one, 0, 0, one};  // 2 tokens, rank 2: +gate when repeated
+    const Cand cand[32] = {{0.0f, 0}, {0.0f, 1}};
+    std::vector<Cand> cands(cand, cand + 32);
+    cands[16] = {0.0f, 0};
+    cands[17] = {0.0f, 1};
+    const uint8_t cnt[2] = {2, 2};
+    const float gate[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    int same = 0, first = 0;
+    for (int t = 0; t < TRIALS; ++t) {
+        int32_t ids[3];
+        DraftDist q[2];
+        sample_draft_chain(pred.data(), succ.data(), cands.data(), cnt, gate, 0, 2, 2, 2, plain, rng, ids, q);
+        if (t == 0) CHECK(ids[0] == 0 && std::fabs(q[0].prob(0) - 0.73105858) < 1e-6, "scores plus the selector's term");
+        first += ids[1] == 0;
+        same += ids[2] == ids[1];
+    }
+    CHECK(std::fabs(first / double(TRIALS) - 0.731) < 0.004 && std::fabs(same / double(TRIALS) - 0.731) < 0.004, "chain draws");
+    std::printf("[PASS] test_sampled_drafts\n");
+}
+
 } // namespace
 
 int main() {
@@ -204,6 +412,8 @@ int main() {
     test_image_hash_and_bf16();
     test_multimodal_plan_and_prefix_reuse();
     test_dflash_rollback_and_swa_ring_policy();
+    test_prefix_store();
+    test_sampled_drafts();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;

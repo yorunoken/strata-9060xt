@@ -8025,6 +8025,11 @@ class Service:
             elif log and key and m is messages[-2 if len(messages) > 1 else -1]:
                 # only the turn before the new message is reported; a request with thinking off is quiet (its replies
                 # have no thinking to restore)
+                if key in self.recent_reasoning:
+                    print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) is known, but the "
+                          "message before it is not the one it was written after (the app or a proxy changed the "
+                          "history, as after a web search)", flush=True)
+                    continue
                 best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
                 n = len(os.path.commonprefix([best, key]))
                 print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "

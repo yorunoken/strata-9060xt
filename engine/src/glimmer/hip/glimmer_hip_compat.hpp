@@ -41,6 +41,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "strata/kernels/grid_pad.hpp"
+
 #if defined(_WIN32)
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -323,6 +325,15 @@ inline bool gcn_is_rdna4(const char* gcn) noexcept {
     return gcn_starts_with(gcn, "gfx1200") || gcn_starts_with(gcn, "gfx1201");
 }
 
+// The first card is an RDNA4 one (asked once).
+inline bool device_is_rdna4() noexcept {
+    static const bool yes = [] {
+        hipDeviceProp_t prop{};
+        return hipGetDeviceProperties(&prop, 0) == hipSuccess && gcn_is_rdna4(prop.gcnArchName);
+    }();
+    return yes;
+}
+
 inline bool gcn_is_rdna35(const char* gcn) noexcept {
     return gcn_starts_with(gcn, "gfx1150") || gcn_starts_with(gcn, "gfx1151") ||
            gcn_starts_with(gcn, "gfx1152") || gcn_starts_with(gcn, "gfx1153");
@@ -340,6 +351,13 @@ inline bool gcn_is_rdna2(const char* gcn) noexcept {
 
 inline bool gcn_has_wmma(const char* gcn) noexcept {
     return gcn_is_rdna4(gcn) || gcn_is_rdna3(gcn) || gcn_is_rdna35(gcn);
+}
+
+// rows x cols blocks, plus whole empty rows where STRATA_GRID_PAD=1 steps past the RDNA4 fill stall (grid_pad.hpp).
+// Only for kernels that return at once when blockIdx.x is past their real rows.
+inline dim3 pad_grid(int rows, unsigned threads, int cols = 1) {
+    const unsigned c = static_cast<unsigned>(cols);
+    return dim3((strata::kernels::grid_pad(static_cast<unsigned>(rows) * c, threads) + c - 1) / c, c);
 }
 
 }  // namespace strata::glimmer::hip_compat
@@ -605,8 +623,23 @@ __device__ __forceinline__ int vcmpne4(int a, int b) {
 }
 
 // Wave32 shuffle wrappers matching CUDA's 32-lane warp semantics (explicit sub-warp width=32).
+// XOR by a power of two reads the partner lane with DPP, inside the VALU. __shfl_xor compiles to ds_bpermute, a round trip
+// through LDS that the next step of a reduction has to wait for. Same value either way, 0 from an inactive lane included.
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t /*mask*/, T val, int lane_mask, int width = 32) {
+#if GLIMMER_HIP_IS_RDNA_W32
+    if constexpr (sizeof(T) == 4) {
+        const int v = __builtin_bit_cast(int, val);
+        switch (width == 32 && __builtin_constant_p(lane_mask) ? lane_mask : 0) {
+            case 1:  return __builtin_bit_cast(T, static_cast<int>(__builtin_amdgcn_update_dpp(0, v, 0x161, 0xf, 0xf, false)));
+            case 2:  return __builtin_bit_cast(T, static_cast<int>(__builtin_amdgcn_update_dpp(0, v, 0x162, 0xf, 0xf, false)));
+            case 4:  return __builtin_bit_cast(T, static_cast<int>(__builtin_amdgcn_update_dpp(0, v, 0x164, 0xf, 0xf, false)));
+            case 8:  return __builtin_bit_cast(T, static_cast<int>(__builtin_amdgcn_update_dpp(0, v, 0x168, 0xf, 0xf, false)));
+            case 16: return __builtin_bit_cast(T, static_cast<int>(__builtin_amdgcn_permlanex16(0, v, 0x76543210, 0xfedcba98, false, false)));
+            default: break;
+        }
+    }
+#endif
     return __shfl_xor(val, lane_mask, width);
 }
 
