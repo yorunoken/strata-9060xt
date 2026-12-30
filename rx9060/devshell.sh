@@ -35,7 +35,7 @@ strata-build-vision() {
     cmake --build build-vision --target strata-vision -j "${JOBS:-2}" )
 }
 
-# strata-build-vision-hip: the optional GPU picture reader; the launcher finds it by itself.
+# strata-build-vision-hip: the optional GPU picture reader. qwen4 uses it only with VISION_GPU=1 (see qwen4 below).
 strata-build-vision-hip() {
   ( cd "$STRATA_ROOT" || exit 1
     cmake -S terminal/tools/vision -B build-vision-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -101,11 +101,16 @@ qwen4() {
   # The launcher looks for packs in ~/Documents; this shell keeps them in $STRATA_MODELS/packs.
   local PACK=${PACK:-$STRATA_MODELS/packs/qwen4-35b-a3b-$q-$qq}
   export PACK
+  # VISION_GPU=0 by default: the GPU picture reader makes the launcher pass --vram-elastic, whose segmented expert
+  # cache (HIP virtual memory) could not be allocated with nixpkgs' ROCm 7.2.4 on this card (2026-12-30: every
+  # start with it failed in ExpertCache, the same start without it served). Pictures then use the CPU reader.
+  # VISION_GPU=1 qwen4 tries the GPU reader again.
+  local vgpu=${VISION_GPU:-0}
   if [ -z "${VISION:-}" ] && { [ ! -x "$STRATA_ROOT/build-vision/bin/strata-vision" ] || [ ! -s "$MODEL_DIR/mmproj-BF16.gguf" ]; }; then
     echo "qwen4: text only (no picture reader or projector; see strata-build-vision and strata-mmproj-get)" >&2
-    VISION=0 "$STRATA_ROOT/rx9060/run-qwen4-strata.sh" "$@"
+    VISION=0 VISION_GPU=$vgpu "$STRATA_ROOT/rx9060/run-qwen4-strata.sh" "$@"
   else
-    "$STRATA_ROOT/rx9060/run-qwen4-strata.sh" "$@"
+    VISION_GPU=$vgpu "$STRATA_ROOT/rx9060/run-qwen4-strata.sh" "$@"
   fi
 }
 
@@ -168,7 +173,7 @@ strata-help() {
   cat <<EOF
 Strata RX 9060 XT ($STRATA_HIP_ARCH, ROCm in \$ROCM_PATH). rx9060/devshell.sh defines these:
   Build      strata-build              engine -> build-q4opt/strata (JOBS=N, default 6)
-             strata-build-vision       CPU picture reader (strata-build-vision-hip: GPU one)
+             strata-build-vision       CPU picture reader (strata-build-vision-hip: GPU one, VISION_GPU=1)
   Model      strata-model-get [BF16|Q8_0]   download and check Swift IQ3_XXS and the n-gram table
              strata-model-prep         make the trunk, the expert pack and the MTP head
              strata-mmproj-get         vision projector (pictures and video)
