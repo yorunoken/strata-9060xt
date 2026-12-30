@@ -127,18 +127,22 @@ cfg = {"exe": exe, "args": args, "cwd": ctrl, "tokenizer": f"{pack}/tokenizer",
 if vision == "1":
     vis = os.environ.get("VISION_CPU_EXE") or vis
     # VISION_MAX_TOKENS: the most picture tokens a picture may take (one token is 32x32 pixels; the reader scales a bigger
-    # picture down, keeping its proportions). Default 2048, about 1080p; less reads faster and keeps less detail.
+    # picture down, keeping its proportions). Default 16384, the most the reader takes (about 16.7 megapixels): a picture is
+    # read at its own size, only rounded to whole 32-pixel tokens. min_tokens 1: a small picture is not scaled up either.
+    # Fewer tokens read faster and keep less detail (2048, about 1080p, was the limit before).
     try:
-        max_tokens = int(os.environ.get("VISION_MAX_TOKENS") or 2048)
+        max_tokens = int(os.environ.get("VISION_MAX_TOKENS") or 16384)
     except ValueError:
         max_tokens = 0
-    if max_tokens < 64:
-        sys.exit(f"qwen4: VISION_MAX_TOKENS={os.environ.get('VISION_MAX_TOKENS')!r} is not a number of picture tokens (64 or more; default 2048)")
+    if not 64 <= max_tokens <= 16384:
+        sys.exit(f"qwen4: VISION_MAX_TOKENS={os.environ.get('VISION_MAX_TOKENS')!r} is not a number of picture tokens (64 to 16384; default 16384)")
     cfg["vision"] = {"exe": vis, "mmproj": f"{m}/mmproj-BF16.gguf", "model": trunk, "gpu": False,
-                     "max_tokens": max_tokens, "threads": 6}
+                     "max_tokens": max_tokens, "min_tokens": 1, "threads": 6}
     if os.environ.get("VISION_GPU") == "1":   # big pictures: the GPU reader, in VRAM the expert cache lends for the encode only (needs --vram-elastic)
         cfg["vision"].update(exe=os.environ.get("VISION_GPU_EXE") or vis + "-hip", cpu_exe=vis, gpu=True, elastic=True, elastic_release=True,
-                             elastic_mib=int(args[args.index("--vram-reserve-mib") + 1]) + 1664,   # the engine counts from 0, and the start's reserve covers the desktop ROCm does not see
+                             # the engine counts from 0, and the start's reserve covers the desktop ROCm does not see. 1664 MiB is the reader at 2048
+                             # tokens; above that its buffers grow, by about 2138 MiB from 1024 to 16384 tokens (strata_control/reader_room.py, an estimate)
+                             elastic_mib=int(args[args.index("--vram-reserve-mib") + 1]) + 1664 + max(0, (max_tokens - 2048) * 2138 // 15360),
                              gpu_min_tokens=int(os.environ.get("VISION_GPU_MIN") or 500))
     if os.environ.get("VIDEO") == "1":   # videos too: needs readers that say VIDEO_PAIR1 (build-q4opt/vision-video), an engine from revision 31 on, and ffmpeg
         cfg["vision"]["video"] = True

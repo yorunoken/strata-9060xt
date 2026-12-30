@@ -99,7 +99,7 @@
 # of a long chat reads the new message only (182k chat: 5.1 -> 0.5 s; rx9060/jumpback.py). Every later jump was already that fast.
 # GPU_MAX_HW_QUEUES=3 (2026-12-13; the runtime's default is 4): with 4, the GPU sometimes moves the prompt's copy and compute queues onto one
 # hardware pipe in the middle of a chat and tool results read ~25% slower until it moves them back (NOTES.md "The tool-result flip"). Not 1 or 2: the engine then skips its queue priming.
-# Pictures are on, up to 2048 image tokens each (VISION_MAX_TOKENS=N: another limit; bigger pictures are scaled down). VISION_GPU=1 (default, 2026-12-13): 500 new picture tokens or more (about a 720p
+# Pictures are on, read at their own size up to 16384 image tokens each (VISION_MAX_TOKENS=N: a lower limit; bigger pictures are scaled down). VISION_GPU=1 (default, 2026-12-13): 500 new picture tokens or more (about a 720p
 # picture) go to the GPU reader, using reserved VRAM with resident experts or borrowing cache space with mmap;
 # smaller ones stay on the CPU reader. A 1080p turn 17.3 -> 4.4 s (NOTES.md "The picture reader borrows the cache"). VISION_GPU=0:
 # the CPU reader for everything, as before. VISION_GPU_MIN=N: another limit. Videos are on too (VIDEO=0: off): a video_url part or the web page's

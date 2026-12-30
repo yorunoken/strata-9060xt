@@ -181,7 +181,7 @@ Strata RX 9060 XT ($STRATA_HIP_ARCH, ROCm in \$ROCM_PATH). rx9060/devshell.sh de
              qwen4-text | qwen4-256k | qwen4-long | qwen4-warm
              qwen4-q4ks | qwen4-iq3s | qwen4-uncensored   other weights (need their files)
              qwen4-clean               delete saved chats
-             VISION_MAX_TOKENS=1024 qwen4   picture limit in tokens (default 2048, ~1080p)
+             VISION_MAX_TOKENS=2048 qwen4   scale pictures down to ~1080p (default 16384: own size)
              PORT=8081 qwen4, CTX=..., --chat-cache-dir DIR: see rx9060/README.md
   Use        strata-ping | strata-ask "question" | strata-logs | strata-gpu
   Check      strata-check [--only STEP] | strata-status | strata-help
