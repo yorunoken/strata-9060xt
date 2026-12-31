@@ -41,6 +41,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "strata/kernels/grid_pad.hpp"
+
 #if defined(_WIN32)
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -195,72 +197,83 @@ namespace strata::glimmer::hip_compat {
 // the desktop compositor or other processes hold VRAM, risking silent WDDM system-RAM spill.
 // Dynamically queries DXGI IDXGIAdapter3::QueryVideoMemoryInfo (zero link dependency on dxgi.lib)
 // and returns the conservative minimum of hipMemGetInfo and DXGI local VRAM budget.
+inline bool query_wddm_local_vram(size_t total_hint, uint64_t& out_budget, uint64_t& out_usage) {
+    out_budget = 0;
+    out_usage = 0;
+#if defined(_WIN32)
+    int dev = 0;
+    hipDeviceProp_t prop{};
+    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess ||
+        prop.integrated != 0) {
+        return false;
+    }
+    const char* env_off = std::getenv("STRATA_WDDM_BUDGET");
+    if (env_off != nullptr && env_off[0] == '0') return false;
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    static HMODULE dxgi_mod = LoadLibraryA("dxgi.dll");
+    if (!dxgi_mod) return false;
+    auto create_factory = reinterpret_cast<CreateFactoryFn>(
+        GetProcAddress(dxgi_mod, "CreateDXGIFactory1"));
+    if (!create_factory) return false;
+    IDXGIFactory4* factory = nullptr;
+    if (!SUCCEEDED(create_factory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory) {
+        return false;
+    }
+    bool ok = false;
+    IDXGIAdapter1* best_adapter = nullptr;
+    SIZE_T best_vram = 0;
+    const size_t t = (total_hint > 0) ? total_hint : static_cast<size_t>(prop.totalGlobalMem);
+    for (UINT i = 0;; ++i) {
+        IDXGIAdapter1* ad = nullptr;
+        if (factory->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+        if (!ad) continue;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(ad->GetDesc1(&desc)) &&
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+            desc.VendorId == 0x1002u) {
+            const size_t dv = static_cast<size_t>(desc.DedicatedVideoMemory);
+            const size_t diff = (dv > t) ? (dv - t) : (t - dv);
+            const size_t best_diff = (best_vram > t) ? (best_vram - t) : (t - best_vram);
+            if (!best_adapter || diff < best_diff) {
+                if (best_adapter) best_adapter->Release();
+                best_adapter = ad;
+                best_vram = dv;
+                continue;
+            }
+        }
+        ad->Release();
+    }
+    if (best_adapter) {
+        IDXGIAdapter3* ad3 = nullptr;
+        if (SUCCEEDED(best_adapter->QueryInterface(
+                __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&ad3))) && ad3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+            if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+                out_budget = static_cast<uint64_t>(vmi.Budget);
+                out_usage = static_cast<uint64_t>(vmi.CurrentUsage);
+                ok = true;
+            }
+            ad3->Release();
+        }
+        best_adapter->Release();
+    }
+    factory->Release();
+    return ok;
+#else
+    (void)total_hint;
+    return false;
+#endif
+}
+
 inline hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     size_t f = 0, t = 0;
     const hipError_t err = hipMemGetInfo(&f, &t);
     if (err != hipSuccess) return err;
-#if defined(_WIN32)
-    int dev = 0;
-    hipDeviceProp_t prop{};
-    if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-        prop.integrated == 0) {
-        const char* env_off = std::getenv("STRATA_WDDM_BUDGET");
-        if (env_off == nullptr || env_off[0] != '0') {
-            using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-            static HMODULE dxgi_mod = LoadLibraryA("dxgi.dll");
-            if (dxgi_mod) {
-                auto create_factory = reinterpret_cast<CreateFactoryFn>(
-                    GetProcAddress(dxgi_mod, "CreateDXGIFactory1"));
-                if (create_factory) {
-                    IDXGIFactory4* factory = nullptr;
-                    if (SUCCEEDED(create_factory(__uuidof(IDXGIFactory4),
-                                                 reinterpret_cast<void**>(&factory))) && factory) {
-                        IDXGIAdapter1* best_adapter = nullptr;
-                        SIZE_T best_vram = 0;
-                        for (UINT i = 0;; ++i) {
-                            IDXGIAdapter1* ad = nullptr;
-                            if (factory->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
-                            if (!ad) continue;
-                            DXGI_ADAPTER_DESC1 desc{};
-                            if (SUCCEEDED(ad->GetDesc1(&desc)) &&
-                                (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
-                                desc.VendorId == 0x1002u) {
-                                // Match by closest dedicated VRAM size to HIP's totalGlobalMem.
-                                const size_t dv = static_cast<size_t>(desc.DedicatedVideoMemory);
-                                const size_t diff = (dv > t) ? (dv - t) : (t - dv);
-                                const size_t best_diff = (best_vram > t) ? (best_vram - t) : (t - best_vram);
-                                if (!best_adapter || diff < best_diff) {
-                                    if (best_adapter) best_adapter->Release();
-                                    best_adapter = ad;
-                                    best_vram = dv;
-                                    continue;
-                                }
-                            }
-                            ad->Release();
-                        }
-                        if (best_adapter) {
-                            IDXGIAdapter3* ad3 = nullptr;
-                            if (SUCCEEDED(best_adapter->QueryInterface(
-                                    __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&ad3))) && ad3) {
-                                DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
-                                if (SUCCEEDED(ad3->QueryVideoMemoryInfo(
-                                        0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
-                                    const uint64_t avail = (vmi.Budget > vmi.CurrentUsage)
-                                                               ? (vmi.Budget - vmi.CurrentUsage)
-                                                               : 0ull;
-                                    if (avail < f) f = static_cast<size_t>(avail);
-                                }
-                                ad3->Release();
-                            }
-                            best_adapter->Release();
-                        }
-                        factory->Release();
-                    }
-                }
-            }
-        }
+    uint64_t budget = 0, usage = 0;
+    if (query_wddm_local_vram(t, budget, usage)) {
+        const uint64_t avail = (budget > usage) ? (budget - usage) : 0ull;
+        if (avail < f) f = static_cast<size_t>(avail);
     }
-#endif
     if (free_bytes) *free_bytes = f;
     if (total_bytes) *total_bytes = t;
     return hipSuccess;
@@ -312,6 +325,15 @@ inline bool gcn_is_rdna4(const char* gcn) noexcept {
     return gcn_starts_with(gcn, "gfx1200") || gcn_starts_with(gcn, "gfx1201");
 }
 
+// The first card is an RDNA4 one (asked once).
+inline bool device_is_rdna4() noexcept {
+    static const bool yes = [] {
+        hipDeviceProp_t prop{};
+        return hipGetDeviceProperties(&prop, 0) == hipSuccess && gcn_is_rdna4(prop.gcnArchName);
+    }();
+    return yes;
+}
+
 inline bool gcn_is_rdna35(const char* gcn) noexcept {
     return gcn_starts_with(gcn, "gfx1150") || gcn_starts_with(gcn, "gfx1151") ||
            gcn_starts_with(gcn, "gfx1152") || gcn_starts_with(gcn, "gfx1153");
@@ -329,6 +351,13 @@ inline bool gcn_is_rdna2(const char* gcn) noexcept {
 
 inline bool gcn_has_wmma(const char* gcn) noexcept {
     return gcn_is_rdna4(gcn) || gcn_is_rdna3(gcn) || gcn_is_rdna35(gcn);
+}
+
+// rows x cols blocks, plus whole empty rows where STRATA_GRID_PAD=1 steps past the RDNA4 fill stall (grid_pad.hpp).
+// Only for kernels that return at once when blockIdx.x is past their real rows.
+inline dim3 pad_grid(int rows, unsigned threads, int cols = 1) {
+    const unsigned c = static_cast<unsigned>(cols);
+    return dim3((strata::kernels::grid_pad(static_cast<unsigned>(rows) * c, threads) + c - 1) / c, c);
 }
 
 }  // namespace strata::glimmer::hip_compat
@@ -594,8 +623,23 @@ __device__ __forceinline__ int vcmpne4(int a, int b) {
 }
 
 // Wave32 shuffle wrappers matching CUDA's 32-lane warp semantics (explicit sub-warp width=32).
+// XOR by a power of two reads the partner lane with DPP, inside the VALU. __shfl_xor compiles to ds_bpermute, a round trip
+// through LDS that the next step of a reduction has to wait for. Same value either way, 0 from an inactive lane included.
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t /*mask*/, T val, int lane_mask, int width = 32) {
+#if GLIMMER_HIP_IS_RDNA_W32
+    if constexpr (sizeof(T) == 4) {
+        const int v = __builtin_bit_cast(int, val);
+        switch (width == 32 && __builtin_constant_p(lane_mask) ? lane_mask : 0) {
+            case 1:  return __builtin_bit_cast(T, static_cast<int>(__builtin_amdgcn_update_dpp(0, v, 0x161, 0xf, 0xf, false)));
+            case 2:  return __builtin_bit_cast(T, static_cast<int>(__builtin_amdgcn_update_dpp(0, v, 0x162, 0xf, 0xf, false)));
+            case 4:  return __builtin_bit_cast(T, static_cast<int>(__builtin_amdgcn_update_dpp(0, v, 0x164, 0xf, 0xf, false)));
+            case 8:  return __builtin_bit_cast(T, static_cast<int>(__builtin_amdgcn_update_dpp(0, v, 0x168, 0xf, 0xf, false)));
+            case 16: return __builtin_bit_cast(T, static_cast<int>(__builtin_amdgcn_permlanex16(0, v, 0x76543210, 0xfedcba98, false, false)));
+            default: break;
+        }
+    }
+#endif
     return __shfl_xor(val, lane_mask, width);
 }
 

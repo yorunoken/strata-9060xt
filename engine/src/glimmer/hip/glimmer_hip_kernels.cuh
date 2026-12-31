@@ -753,7 +753,8 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
     const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
     float* __restrict__ out,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale) {
+    int sw_win, int kv_cap, bool causal, float scale,
+    const int* __restrict__ d_min_pos = nullptr) {
     constexpr int kWarps = 8, kWidth = 128;
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
@@ -761,7 +762,11 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
     const int kv_h = h / (n_head / n_kv);
     const int q_pos = pos0 + row;
     const int end_p = causal ? (q_pos + 1) : pos0;
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    if (!causal && d_min_pos != nullptr) {
+        const int mp = min(*d_min_pos, max(0, end_p - 1));
+        if (mp > p0) p0 = mp;
+    }
     const int n_pos = end_p - p0;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -979,8 +984,8 @@ __host__ __device__ __forceinline__ int kv8_stride(int n_kv, int head_dim) {
 
 __device__ __forceinline__ float lane_sum(float v) {
 #pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
-    return __shfl_sync(0xffffffffu, v, 0);
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;  // every lane added the same pairs in the same order: all hold the same bits, no broadcast
 }
 
 // Per-head RMSNorm on Q and K + interleaved/split RoPE on sliding layers, plus append K/V to Q8 cache.
@@ -1393,6 +1398,7 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
     const float* __restrict__ ext_l)  // [T, n_head] or nullptr (l_ext)
 {
     const int h   = static_cast<int>(blockIdx.x);
+    if (h >= n_head) return;  // pad_grid's empty blocks
     const int row = static_cast<int>(blockIdx.y);
     const int d   = static_cast<int>(threadIdx.x);
     const int n_sp = min(n_gpu_splits, 64);
@@ -1466,7 +1472,7 @@ inline void launch_gqa_split_reduce(
     const float* ext_o = nullptr, const float* ext_m = nullptr, const float* ext_l = nullptr) {
     if (T <= 0 || n_head <= 0 || head_dim <= 0) return;
     const int sp_stride = (split_stride > 0) ? split_stride : n_gpu_splits;
-    k_gqa_split_reduce<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 128, 0, stream>>>(
+    k_gqa_split_reduce<<<hip_compat::pad_grid(n_head, 128, T), 128, 0, stream>>>(
         part_o, part_m, part_l, out, n_head, head_dim,
         n_gpu_splits, sp_stride, ext_o, ext_m, ext_l);
 }
@@ -1644,7 +1650,7 @@ __global__ void __launch_bounds__(256) k_gqa4_attention_fp16_split_s1(
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_kv_len, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale, int num_splits,
-    int split_stride = 0) {
+    int split_stride = 0, const int* __restrict__ d_min_pos = nullptr) {
     constexpr int kWarps = 8, kWidth = 128, kRowTile = 2, kTileP = 32;
     constexpr float kLog2e = 1.4426950408889634074f;
     constexpr float kLn2   = 0.6931471805599453094f;
@@ -1664,7 +1670,11 @@ __global__ void __launch_bounds__(256) k_gqa4_attention_fp16_split_s1(
     const bool row_ok = (row < T);
     const int kv_mask = sw_pow2_mask(kv_cap);
 
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    if (d_min_pos != nullptr) {
+        const int mp = min(*d_min_pos, max(0, end_p - 1));
+        if (mp > p0) p0 = mp;
+    }
     const int n_pos = max(0, end_p - p0);
     const int chunk_sz = (n_pos + num_splits - 1) / num_splits;
     const int sp_start = sp * chunk_sz;
@@ -5551,6 +5561,14 @@ __global__ void k_verify_leviathan(
             out_ids[row] = (has_draft && s_q_id[0] >= 0 && s_q_id[0] < vocab) ? s_q_id[0] : 0;
         }
     }
+}
+
+// The 64 best tokens of each row, best first, for the host judge (glimmer_spec_sample.hpp).
+// Grid: (count), Block: 256.
+__global__ void k_row_top64(const float* __restrict__ logits, DraftCand* __restrict__ out, int vocab) {
+    __shared__ DraftCand s_wtop[8][64];
+    block_extract_top64(logits + static_cast<size_t>(blockIdx.x) * vocab, vocab, 64, s_wtop);
+    if (threadIdx.x < 64) out[blockIdx.x * 64 + threadIdx.x] = s_wtop[0][threadIdx.x];
 }
 
 // Opt-in Zero-Entropy Speculation (Exponential-Race, arXiv:2612.25280 Eq. 2-3) verify kernel.

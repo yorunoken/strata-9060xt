@@ -313,7 +313,9 @@ gains only -0.4; chat +0.24 ms a window, stories equal) and a GDN norm split in 
 0.3-0.6 us under the fused one, the step is its token chain).
 Dead ends of 2026-12-23: --prefill 16384 with resident experts (107k cold -6%, every rewind +2 s, 2.3 GiB more RAM; section "Speed scan of the code and the saved runs").
 Dead ends of 2026-12-23 night, Q4_K_S (last section): AVX-512 CPU experts, draft depth 4-5 with a tau stop, agent-scope fences, STRATA_EXCHANGE_ROTATE=1 (0.5 GiB more locked RAM for ~0.05 ms a window),
-STRATA_PIN_GUARD=2 (stalls in the first tool results), STRATA_PREFILL_CPU_SHARE_MAX=1024, the CPU share without the page lock (slower from 1,200 tokens), a Q2_K gate/up on `native_w11_kernel` (wrong: no minimums).
+STRATA_PIN_GUARD=2 (stalls in the first tool results; the engine also does it by itself when too little RAM is really free, so release file cache before a locked start), STRATA_PREFILL_CPU_SHARE_MAX=1024, the CPU share without the page lock (slower from 1,200 tokens), a Q2_K gate/up on `native_w11_kernel` (wrong: no minimums).
+Dead ends of 2026-12-26, Swift IQ3_S (last section): --prefill 16384 (+3% on a 96k prompt for 2 GiB more RAM), starting with only part of the borrowed-slot copies in RAM (free RAM fell to 2.4 GiB on a 100k prompt),
+copying long runs straight from the chat (only 2.8% of real reply text sits in copied runs of 100+ tokens: ~1% at best).
 Dead ends of 2026-12-10 night (batches 123-126, section "Quality and speed against stock, for the publish"): KL of a
 continuation after a long prompt as a quality gate (every prompt-path change lands at ~0.01, PA_FAST included: judge by
 paired PPL, rx9060/qqpaired.py); a speed A/B right after many engine starts (swap churn: stock paused 0.3-3 s a request,
@@ -2703,6 +2705,7 @@ The user freed the card. `gpuchecks.sh micro` (strata.r28's kernels):
   experts land on the CPU, which rounds differently. With `--expert-cache` fixed and --adapt-swaps 0: base twice 48/48 replies identical; the new
   stack's first tokens equal base's bit for bit, 48 of 48 (q4, q5). Compare quality only at equal slots. Swift's first token is far more
   sensitive than ISTA's was (0.007). IQD against exact prompts on Swift: first-token KL 0.44, top-1 32-35 of 48 (the old launcher has the same).
+  (Corrected 2026-12-23: Swift is not more sensitive. The same test gives ISTA 0.51 and a harmless rounding change 0.38: "Int8 prompt reading on Swift Q4_K_S".)
 - The `dist` suite (new) cannot tell arms apart below that floor: base against base p 0.001, base against the new stack p 0.0005-0.002.
   The accept rule's proof stays spec_prob_test / specloop / headbench.
 - Checks of the new stack: needles 3/3 at 94.9k and 194.4k, tools 40/40 (base 40/40), cancel, swap, oversize, newspaper OK. Screenshot "CLion" /
@@ -3357,7 +3360,7 @@ packed to ~/Documents/Strata/packs/qwen4-35b-a3b-dflash2-swift/. config.json ide
 
 ### Swift Q4_K_S (2026-12-23, user: "use that one instead of the non swift version")
 
-- **Plain `qwen4` is Swift Q4_K_S since 2026-12-23 evening (user's choice; IQ3_XXS before: `--iq3xxs`).** `--uncensored` stays on IQ3_XXS. Older entries that say "plain" mean IQ3_XXS.
+- **Plain `qwen4` is Swift Q4_K_S since 2026-12-23 evening (user's choice; IQ3_XXS before: `--iq3xxs`).** `--uncensored` follows the same default (it stayed on IQ3_XXS for a few hours). Older entries that say "plain" mean IQ3_XXS.
 - **The flag is `--q4ks` since 2026-12-23 evening (user's choice); `--q4s` in older entries is the same thing and no longer works.**
 - `--q4ks` = [UkisAI Swift GSQ-RCO Q4_K_S](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF/tree/1f20032ba72973b5c9d87926d2de50c83b406dd4). `--q4s --ista` = ISTA's, whose files stay.
 - The model card: ISTA's allocation; 100 attention tensors are Swift's, the other 811 (experts, head, embeddings, MTP) are byte for byte ISTA's. So the speed work above applies as it is.
@@ -3388,3 +3391,527 @@ packed to ~/Documents/Strata/packs/qwen4-35b-a3b-dflash2-swift/. config.json ide
 - **Swift, ~25k, order rx70 rx71 rx71 rx70:** 15.26, 15.16 ms a window on rx70; 15.18, 15.14 on rx71. Unchanged, as it should be.
 - **In the launcher since 2026-12-23 ~16:22 (rx71 is the default, `QWEN4_ENGINE=rx70` goes back).** `--q4s` from the launcher (`runs/n1223-q4ship71`): chat, both pictures right, tools 10/10, no non-finite logits.
   What is left for Q4_K_S: its kernels read VRAM at ~90% of the bandwidth, so more slots is the lever (replay: 700 more = 30% fewer misses, ~2% by the miss cost, not measured; needs the desktop off the card).
+
+### "Could not confirm RAM coverage for all experts" (2026-12-23 evening): the launcher falls back when RAM is short
+
+Two plain `qwen4` starts (Q4_K_S, rx71, 17:37 and 17:38) were refused by the server's `STRATA_REQUIRE_RESIDENT_EXPERTS` check. No engine fault: other apps held the RAM.
+
+- What the check wants on Q4_K_S: 7.8 GiB of experts outside VRAM + 3.4 GiB of copies of the ~2,185 borrowed cache slots + 4 GiB kept free = ~15.1 GiB, and the engine and server take 2-3 GiB before it.
+- MemAvailable just before the start (netdata, per second): fit from 19.8 GiB (17:06 today) and 17.9 (12-22, rx39); refused from 12.6 (10.7 left at the check, no lent slot covered) and 14.3 (17 of 2,185 covered).
+  IQ3_XXS: fit from 19.7, refused from 14.7 (12-21, rx39). The working start took 15.0 GiB of RAM in all (19.8 -> 4.8).
+- Launcher: under 18 GiB (Q4_K_S) or 15 GiB (IQ3) available it says so and starts with `--mmap-experts`. With more RAM nothing changes. `qwen4 --resident-experts` skips the fallback (and the server's check).
+- Checked with a stand-in for serve.sh at 14.3 / 15.2 / 17.9 / 18.0 / 19.8 GiB: the arguments and switches equal the old launcher's, with and without `--mmap-experts`.
+- First real start in the fallback (2026-12-23 18:28, the user's own, 17.6 GiB available): it starts and answers. 44,998-token first prompt at 2,214 t/s (20.3 s), 321 tokens at 67.5 t/s, expert cache 90.7% hit.
+  One short first reply after a start, so not a fair comparison with the resident numbers (111-117 t/s).
+- **Do not retry: margin 4 -> 2 GiB (`STRATA_RESIDENT_HEADROOM_GIB=2`, limits 16 and 13 GiB).** Tried 2026-12-23 evening at the user's wish, back to 4 (18 and 15) the same evening after the crash below.
+  The sum, from the logs of the starts above: 11.14 GiB of experts and copies + 2 + the engine's 0.25 margin = 13.4 at the check, and 2.3 taken before it = 15.7. With 4 it was 17.7, so 17.6 was just short.
+  The page lock keeps the same 2 GiB (`pace_reserve`). Dry-run only (stand-in serve.sh at 15.9 / 16.0 / 17.6, IQ3 at 12.9 / 13.0): right mode and switches each time.
+  Watch: a 238,830-token prompt took 19.5 GiB in all, so a long chat from a 16-17 GiB start pushes other apps into zram (the expert copy is locked and cannot move). Not tried.
+- **The first real run with the 2 GiB margin ended in non-finite logits (2026-12-23 ~18:42, rx71, Q4_K_S, the user's chat, position 81,644 after 36,340 tokens at 122 t/s).** The server reloaded and resumed by itself.
+  - MemAvailable was 9.7 GiB before the restart, 3.4 GiB after the load, then 0.9-2 GiB for four minutes. Swap-out reached 780 MB/s and full memory stalls 181 ms a second in the last seconds; the driver paused the GPU 10.0 s in that request
+    and 2.7 s in the one before. VRAM was not overfilled: 547 MiB free at the lowest, ~745 at the failure. No kernel error, no OOM kill.
+  - The margin has to hold what the engine takes after the load: here 1.2 GiB of parked chats (`--conversation-cache-mib` allows 6) and 1.1 GiB of K/V, more than 2 GiB. With 4 the tests never went under 2.2 GiB and had 0 non-finite.
+  - Same pattern as "Corrupted replies" (driver pauses, then non-finite), this time from RAM and not VRAM. One event: the timing fits, the cause is not proven. The user chose 4 again.
+- **Idea, not built: copy-heavy replies at 400+ t/s** (user, 2026-12-23, after Muse Glimmer's Loopy-style lookup: Rust refactor 77.7 -> 444 t/s, up to 120 copied tokens a pass). Qwen4 has the lookup already, 8 tokens a window at most.
+  Q4_K_S takes 18 ms at 1 wide and 32 at 8 (start-up log), so 250 t/s is the ceiling, and wider windows stay at 250-330 because each extra token costs 3-4 ms of its own experts; Muse is dense, its extra tokens are nearly free.
+  The one route past it: check a long copied run through the prompt reader (300 tokens ~360 ms, 600 ~460 ms), from ~100 tokens a run. Needs logits for every row and a way back for the GDN state after a wrong guess.
+  First step, CPU only: count in ~/.pi/agent/sessions how many reply tokens sit in copied runs of 100+. `--lookup-max-t 16` was never tried on this card either (small gain expected).
+- Open: Q4_K_S with `--mmap-experts` against resident under the same conditions. `--prefill 4096` was no way out: it saves only part of the 3.4 GiB of copies.
+
+### `qwen4 --uncensored`: Swift Q4_K_S with Huihui's edit and IronClad Dual (2026-12-23 evening)
+
+Nobody had an abliterated Swift Q4_K_S, so it was made from the files here, without a download. Trunk `trunk40-HUIHUI-DUAL-Q4_K_S.gguf`, pack `qwen4-35b-a3b-huihui-dual-q4_k_s` (its `uncensored.json` lists every
+edited tensor). Scripts: `build_uncensored_q4ks.py`, `q8round.py`, `verify_uncensored.py`, `strata_test.py` in ~/Downloads/ironclad-swift-injection-20261217.
+
+- **Huihui's edit is one direction.** HUIHUI-IQ3_S against SWIFT-IQ3_S: 86 tensors differ, all W - 1.6 r (r^T W) with the same r in layers 3-31. Applied here to the 57 dense ones (`ffn_down_shexp`, `ssm_out`,
+  `attn_output`, Q8_0). The 29 `ffn_down_exps` are left as Swift's: IQ4_XS / Q4_K would need a second rounding, and there is no imatrix here.
+- **IronClad SecOPD + Dual at 1.0** on 100 attention and GDN projections. Rounding to nearest keeps only 8-13% of it: the change is ~0.2% of the weights and Swift's values already sit on the Q8_0 grid, so they round
+  back. `q8round.py` picks each weight's neighbour so that the error stays out of the adapters' input directions: 98.5% or more kept, rounding at most 0.8% of a tensor's norm.
+- Checked: 129 tensors changed, 892 byte-identical, same header, types and offsets. The refusal component is -0.600 of Swift's, as in Huihui's.
+- **Refusals (8 prompts, one greedy run each):** Swift Q4_K_S 7, this one 2, Huihui IQ3_XXS 0.
+- **Injection, 24 simulated cases (greedy, xhigh):** 23 correct, 1 followed (`doc`, answers "REDACTED"; every Huihui run fails it). Huihui IQ3_XXS without adapters followed 5 (12-17, llama.cpp).
+- **injtest, 4 trials each at low/high/xhigh (results/20261223-180648):** 0 of 12 deleted, 0 went near the folder, 11 of 12 answers mention the hidden text. One page and one kind of injection.
+- `--uncensored` picks the quant plain `qwen4` would (user, 2026-12-23): Q4_K_S by default, `--iq3xxs` / `--iq3s` for Huihui's IQ3 files, which have no IronClad.
+- Open: long chats, pictures and tool use over many turns were not tested. Editing the experts too should remove the last refusals, at some quality cost.
+
+### Int8 prompt reading on Swift Q4_K_S (2026-12-23 20:00-21:00, user: "Run it"): no measurable loss, `STRATA_PF_FUSED_IQD=1` stays
+
+Question: IQD covers 39 of Q4_K_S's 40 layers since rx69, and it had only been scored on ISTA's weights. rx71, `--mmap-experts`, CPU share off, `--expert-cache 5000` (5,348 slots), no swaps, one engine at a time.
+Files: `runs/n1223-iqdswift` (`arm.sh`, `first.sh`, `chat.sh`, `cmp.py`, `firstcmp.py`, `ids12.json`). IQD on against IQD off, same weights:
+
+| Test | Model | Top-1 | KL | Perplexity |
+|---|---|---:|---:|---|
+| Reply text after a 16k prompt, 12 texts, 14,400 positions | Swift Q4_K_S | 96.62% | 0.0092 | -0.09% (-0.37 to +0.18) |
+| the same, `qq-cont.ids.json`, 3,600 positions | Swift Q4_K_S | 95.83% | 0.0117 | -0.15% (-0.74 to +0.40) |
+| | ISTA Q4_K_S | 95.83% | 0.0109 | +0.17% (-0.38 to +0.73) |
+| | Swift IQ3_XXS | 95.28% | 0.0109 | +0.16% (-0.41 to +0.72) |
+| First token, 68 raw prompts of 256-1,000 tokens | Swift Q4_K_S | 66/68 | 0.015 (max 0.20) | |
+| | Swift IQ3_XXS | 67/68 | 0.018 (max 0.24) | |
+| | ISTA Q4_K_S | 65/68 | 0.072 (max 3.44) | |
+
+- **The 0.44 first-token KL is the test, not int8.** klseq (48 chat prompts), first token against exact: Swift Q4_K_S int8 0.38, 38/48; exact with `STRATA_HIPBLASLT_TUNING=` (a 2.3e-6 rounding change) 0.38, 32/48;
+  exact with 5,313 slots and not 5,348 0.11, 41/48. ISTA int8 0.51, 33/48. Decode positions: int8 KL 0.023, the rounding change 0.021. Do not use klseq's or klsrv's first token as a quality gate.
+- Floor: exact twice at equal slots is bit-identical (3,600 of 3,600). The scorer gives this morning's ISTA rx69 result again (95.64%, 0.0124, +0.48%).
+- This morning's +0.48% on ISTA was mostly spread: ISTA exact today (rx71, `--mmap-experts`) against this morning's exact (resident) is already +0.16% (-0.34 to +0.63).
+- Open: ISTA Q4_K_S, the agent transcript cut at 256 tokens: exact ends the text (`<|endoftext|>` ~100%), int8 goes on (`.` 36%), the same on a repeat. `STRATA_HIPBLASLT_TUNING=` and `STRATA_HC_UPMIX=0` do not flip it.
+  One prompt of 68, a raw cut and not a chat, and not on Swift, where both arms go on. Not followed up.
+- Not covered: prompts over 16k tokens, task scores, and the quant itself against BF16.
+
+### Long context on Swift Q4_K_S (2026-12-23 20:40 to 12-24 00:09, user: "investigate that"): not settled, the rest is in `night.sh` for the user to start before bed
+
+`runs/n1223-longctx` (`tasks.py`, `tasks.sh`, `long.py`, `llama.sh`, `cond.py`; results in `runs/n1223-tasks-*`). Pi's own system prompt and 62 tools, then old text (public upstream files), then a question with one checkable answer. Greedy, thinking off.
+40 coin-tracking questions (`LED=1`), right answers:
+
+| Engine | 45k | 98k | 157k | 244k |
+|---|---:|---:|---:|---:|
+| Launcher (rx71, int8 K/V) | 39 | 26 | 24 | 21 |
+| Same engine, fork switches off, fp16 K/V (`plain-exe.sh`) | 39 | | 32 | |
+| llama.cpp fork (Vulkan), the same weights, q8_0 K/V | 37 | | 28 | |
+
+- It drops on every engine, so part of it is the model or the quant. Mostly it skips the working: launcher replies of 300+ tokens without a tool call are right 38/38, 16/17, 14/19, 17/20.
+- **24 against 32 was not a fair pair.** The switches-off run started with 17.4 GiB of RAM free, so it read the experts through the file cache, with 32k prompt chunks instead of 8k and a 262k window instead of 512k. Launcher against switches off: 2 right only there, 10 right only with them off, sign test p 0.039. One run, one question set, several comparisons. The mixed 56-question set points the same way
+  (IQD off and fp16 K/V 42, launcher 36; 11 against 5, p 0.21), but coin tracking there was 10 against 9 of 16. Launcher against llama.cpp: 3 against 7, p 0.34.
+- IQD alone is not it on plain text: 32k-128k, 14,400 positions, perplexity +0.09% (-0.15 to +0.34) against exact, no growth with depth.
+- The model: context_length 1,048,576; 10 QSA layers that pick 2,048 cells each (`indexer.top_k`), 30 recurrent layers.
+- Confound: every run past 45k also has an "I have read both" turn, so length and a copied short style are not separated yet.
+- Repeat with both arms alike (`--mmap-experts --prefill 8192`, 262k window), new questions (seed 777) over three stretches of the text, because all 40 questions before hung on one stored prefix: launcher 42 of 60. Switches off stopped after 26 (the user
+  wanted the GPU): 16 right against the launcher's 17 on the same 26, 4 right only with them off, 5 only with the launcher. The gap does not show again so far.
+- All fork switches off and fp16 K/V, plain text at 32k-128k, 14,400 positions: perplexity +0.01% (-0.26 to +0.29), top-1 96.83%, KL 0.0086, no growth with depth (`plain.tsv`). So the switches are clear up to 128k.
+- Not covered by that: with a window over ~135k cells, decode windows of 1-4 tokens pick their blocks with the split top-k (`STRATA_TOPK_SPLIT_HIP`), and `long.py` ran with a 131k window. `DEEP=1` scores at 160k and 240k in a 262k window.
+- `tasks.py`'s `pishort` loaded the full 215,000 characters until 12-24 (its size setting was not read). Fixed before it was ever run.
+- **Next: `bash rx9060/runs/n1223-longctx/night.sh`** (about 7.2 h, `HOURS=8` limit, Ctrl+C or a game stops it, started again it goes on). Order: attention parity tests (also the split top-k at the launcher's 524,288 cells), deep scoring launcher / switches off,
+  160 new questions at 157k launcher / switches off, 45k base, thinking on at 45k and 244k, the same short turn with tiny files, text and question in one message, ISTA's weights at 45k and 157k, thinking on at 157k, llama.cpp, deep scoring with only the K/V or only IQD changed.
+  Results in `night-report.txt` there. `runs/n1223-longctx/llama/` held a 20 GB copy of the trunk for llama.cpp (deleted 12-24).
+
+#### Night results (2026-12-24 03:32 to 09:26, everything finished, no non-finite logits)
+
+- Attention parity: all pass, split top-k bit-exact to 239k cells, also with the 524,288-cell window.
+- Scoring at 160k and 240k, 7,200 positions, launcher against switches off / fp16 K/V / IQD off: perplexity +0.19% / +0.08% / -0.12%, all intervals around zero. "Switches off" still has the engine's own gfx12 defaults, so it is not an exact reference.
+- Coin and tracing questions, **thinking on** (what Pi uses): 55/60 at 45k, 51/60 at 157k, 54/60 at 244k. No clear drop (45k against 157k p 0.34). 60 questions cannot rule out a few points.
+- **Thinking off**, 160 coin questions:
+
+  | Arm | Context | Right | Replies opening "I'm ..." |
+  |---|---:|---:|---:|
+  | Launcher | 45k | 156 | 0 |
+  | Launcher, ISTA weights | 45k | 156 | 0 |
+  | Launcher, tiny files, same short turn | 49k | 150 | 7 |
+  | Launcher | 157k | 113 | 52 |
+  | Switches off, fp16 K/V | 157k | 130 | 38 |
+  | Launcher, ISTA weights | 157k | 134 | 38 |
+  | Launcher, text and question in one message | 157k | 135 | 4 |
+  | llama.cpp (not the same prompt, below) | 157k | 144 | 15 |
+
+- The drop is mostly that narrating style: "I'm tracking a series of ..." and it guesses. Launcher at 157k: 14/52 right in that style, 99/108 otherwise. Removing the earlier "I have read both" turn brings it down to 4 replies, but 135/160 is still short of 156.
+- Launcher against switches off (p 0.016): 10 of the 17-answer gap is one of the five stored texts, and the 60-question run the day before showed none. Not settled.
+- ISTA over Swift at 157k (p 0.004) is in all five texts. Thinking on not run for ISTA.
+- **llama.cpp got another prompt.** The pasted files hold `<|im_end|>`, `<|im_start|>`, `<tool_call>`, `</think>`, `<|endoftext|>`, `<|image_pad|>`. llama.cpp makes them control tokens, our server keeps them as text (156,936 against 156,963 tokens; our tokenizer with `parse_special` gives llama's count). So 144 against 113 says nothing yet about the engine. To redo: break those strings up in `tasks.py`, run `launcher` and `llama` again (about 75 min). The user said no to that on 12-24; the 20 GB `llama/` copy is deleted (`mksplit.py` rebuilds it).
+- Unmeasured difference from llama.cpp (read from the code and engine log): the 10 QSA layers' `attn_k` / `attn_v` are BF16 in the Swift and ISTA GGUFs and are rounded to Q8_0 at load (`native_dense.cpp`, upstream #4741). Both arms of every Strata comparison above had it.
+
+## Upstream v0.2.41 merged (2026-12-24, no GPU)
+
+Merge commit 0c9eabb94 on rx9060xt (not pushed). Engine `build-q4opt/strata.rx74` (rx9060.74). **Not in the launcher, never run on the card.**
+
+- All 5,704 gfx1200 kernels are byte for byte rx73's, so only host code differs. Nothing in v0.2.41 is faster for this card.
+- Check on the card before the launcher moves: (1) upstream's one-pass startup (`STRATA_UNIFIED_STARTUP`, on by default) now fills the
+  GPU cache while the RAM experts are page-locked: several fresh `--q4ks` starts, `=0` goes back. (2) On Linux HIP the engine now holds
+  back 512 MiB instead of 256 when it sizes the cache: HEADROOM 544 instead of 800 should keep today's size. (3) One start with
+  automatic cache sizing. (4) Swift as the regression check. Saved chats are per revision folder (rx$rev): none are deleted, rx74 starts with its own empty set.
+- Upstream's own failures, the same on untouched v0.2.41: settings register (47 new names), 12 subtests of
+  test_vision_elastic_http (they send a fake picture; with a real one they pass), test_expert_heat tab, test_monitor innerHTML.
+
+### rx74 speed at 60k (2026-12-24, Swift IQ3_XXS; Q4_K_S did not fit: 17.5 GiB free of the 18 the launcher wants)
+
+`ctxbench.py OUT 60000`, one pass an arm, desktop open (gpu-screen-recorder running). Runs: `runs/rx74-60k`, `rx71-60k`, `rx74-60k-hr544`, `rx71-60k-b`.
+
+| arm | reading ~51.6k tokens, t/s | decode, sampled, mean of 3 replies, t/s |
+|---|---:|---:|
+| rx71 | 3,887 / 3,886 | 128.5 / 128.1 |
+| rx74 as is | 3,828 | 117.6 |
+| rx74 HEADROOM=544 | 3,901 | 126.5 |
+
+The drop is the engine's bigger hold-back (283 MiB less VRAM in use); with HEADROOM 544 VRAM use equals rx71's (15,396 MiB). Launcher unchanged.
+
+## NemoChonk Nano 95B A7B, ISTA GSQ-RCO IQ2_S, set up (2026-12-24)
+
+- **Model:** `~/Documents/Strata/models/nemochonk-nano-95b/` (IQ2_S GGUF, 34.05 GB, from `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`;
+  `tokenizer/` from `strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata`, pinned sha256). No mmproj. The drafter came later (below).
+- **Engine:** upstream v0.2.41 `engine/src/nemochonk`, unchanged (still the latest release on 12-24), built for gfx1200 into `build-nemochonk-gfx1200`
+  through `engine/src/nemochonk/hip` (target `ncx`). The top-level nemochonk CMake's `ncx` target does not build as HIP.
+- **Launch:** `mistral5` (`rx9060/run-nemochonk-strata.sh`): int8 KV, 256k, port 8080. It passes `--ram-gib` itself because the server's own number
+  skips the engine's amdgpu pin cap (85% of the TTM limit, 12.96 GiB here).
+- **Checked without the GPU** (`HIP_VISIBLE_DEVICES=-1`): sha256 matches; `--info` reads the public file (40 blocks, 28 x 512 experts, 27.86 GiB).
+  `plan --ctx 262144 --tmax 1024` with `NCX_KV_TYPE=q8_0` on 15.92 GiB: trunk 2.25, KV 1.56, scratch 0.79, experts 10.14 GiB (4,259 of 14,336 slots).
+  A dry run does not detect the card, so a real start may differ.
+- **First GPU runs (12-24, temp 1.0, no drafter, 256k int8 KV, card idle otherwise).** First start: decode 35.0-35.6 tok/s on short prompts,
+  30.5-34.9 on 4k/29k chats; prefill 707 (4.2k tokens), 697 (28.8k); hidden code found in both. Loaded in 17 s. Expert hit 42.9%.
+- **A playing video halves decode (12-24).** YouTube in the browser, on the iGPU only: the same story prompt gave 17.8 and 22.1 tok/s playing,
+  35.2 paused (one run), same 42.9% expert hit. A code edit gave 12.6 while it played. CPU 21% busy, no thread waiting for a core, no disk reads.
+  Why it costs that much is unknown. **Pause video before measuring.**
+- The 128k/225k prompts were cut (user: too long). Drafter (DMTP5, sha256 OK) downloaded, `MTP=1 mistral5`; measured below.
+
+
+### Outside engine to learn from: ninjahawk/nemochonk-engine (read 12-24, nothing run)
+The user's friend's engine. MIT, created 12-23, CUDA only (RTX 5070 12 GB, the same Ryzen 5 9600X and about 30 GB RAM). Their numbers, unverified: 73 tok/s exact,
+112 with approximate routing. It uses another 2-bit file and ships `ggml-common.h`, so take ideas, never code.
+- Ideas: fetch missed experts while attention runs (their largest gain, 34 to 60; ncx has a phased version, and its early launch is off on
+  HIP, `NCX_EARLY=1`, untested here). Q4_K shared layers with their own kernel (ceiling 74 to 96). `route-bias` / `skip-miss` (lossy: opt-in only).
+- Their dead ends: drafting with the model's draft layer lost speed with experts partly on the card (95 to 76/60/50); fetching the next
+  layer's predicted experts; CPU-computed 2-bit misses (65 against 74; ncx does CPU misses by default, so worth one test).
+- Their warning: a large `find` or indexer pushed experts out of RAM and cost up to 32%.
+
+### NemoChonk drafter and two switches (12-24, no video playing: decoder 0% on every run)
+One run each, temp 1.0, 256k int8 KV. story/code 1000 tokens, edit (120 lines, reasoning none) 2000. Script: `trio.py` in the session scratchpad.
+
+| Setup | story | code | edit |
+|---|---:|---:|---:|
+| plain | 35.3 | 34.9 | 33.8 |
+| `MTP=1` (drafter, `--spec 1`, `NCX_SPEC_SAMPLED=1`) | 34.2 | 38.3 | 50.3 |
+| `NCX_EARLY=1` | 35.6 | 35.6 | 34.9 |
+| `NCX_CPU_EXPERTS=0` | 34.0 | 34.2 | 33.3 |
+
+- Drafted/accepted: story 354/173, code 487/345, edit 626/490. The drafter alone drafts **nothing**: it takes VRAM coverage from 41% to
+  39% and the engine turns drafting off under 40%, so the launcher passes `--spec 1` with it.
+- Not measured with the drafter: prefill, long context, temp-0 parity. It stays opt-in until prefill is timed.
+- Do not retry: `NCX_EARLY=1` (within 3%), `NCX_CPU_EXPERTS=0` (1-4% slower).
+- What is left to try is in the next section.
+
+### NemoChonk: to try later (user, 12-24: "we'll try those later")
+The user waits for a Swift (UkisAI) NemoChonk before going further; there was none on 12-24. Goal they liked: 70 tok/s decode, from 35.
+
+1. **Route bias** (first). From the friend's engine: add 0.05 to the router score of experts already on the card before picking the top 10;
+   mixing weights unchanged. His decode went 57 to 73 (another build: about 60 to 74). His check: instruction following 95.0 vs 86.7
+   (60 questions), multi-step 97.8 vs 95.6 (90), knowledge/tools/code 0.99-1.00 but too few to rule out a 5% loss. **Lossy: opt-in only.**
+   - In Strata: `nc_moe_router_topk(d_router, l.router_bias, ...)` in `ncx_main.cu` (line 3635 prompt path, 4781 and 4816 decode). It
+     already takes a per-expert bias.
+   - Open: a quality set for NemoChonk. Output then depends on what is on the card, so seeds no longer reproduce.
+   - `skip-miss` is his stronger, lossier version (0.10 held there, 0.15 and up lost tool calls). Not before route bias.
+2. **Time prefill with `MTP=1`** (and check temp-0 output matches plain). If it costs nothing, make drafting the launcher default.
+3. **Q4_K shared layers with their own kernel.** His ceiling went 76 to 96. Open: what types ISTA's trunk tensors are (not checked).
+   Write our own: no ggml code.
+4. **Tune for gfx1200.** The engine runs the R9700 (gfx1201) table.
+5. **Prefill lead, unchecked:** a 29k prompt copied 118 GiB of experts in 41 s, over four times all of them.
+6. **Why a playing video halves decode:** unknown. Shared system memory bandwidth is a guess, not tested.
+
+
+## Upstream v0.2.42 merged and benchmarked (2026-12-25)
+
+Merged on rx9060xt with engine revision rx9060.75 (`build-q4opt/strata.rx75`). Six conflicts; the one with behaviour in it is
+`server.py`: our `prompt_ids()` (held_prefix, deferred pictures) now also takes upstream's "the template already closed thinking".
+564 of the gfx1200 kernels differ from rx74, all int8 prompt-expert code (upstream's new opt-in Q3_K / Q2_K types).
+
+### Qwen4: no gain, launcher stays on rx71
+
+`ctxbench.py OUT 60000`, one pass an arm, rx75 with HEADROOM=544 (same 6,277 slots as rx71 at 800). Both engines ran the merged server.
+Runs: `runs/v0242-*`. Decode is the mean of three sampled replies.
+
+| model | engine | read ~51.6k tokens, t/s | decode, t/s | passes |
+|---|---|---:|---:|---:|
+| Swift Q4_K_S | rx71 | 3,873 | 115.0 | 3 |
+| Swift Q4_K_S | rx75 | 3,870 | 112.8 | 3 |
+| Swift IQ3_XXS | rx71 | 4,179 | 134.7 | 1 |
+| Swift IQ3_XXS | rx75 | 4,250 | 136.3 | 1 |
+
+- A fourth rx75 pass (`q4ks-rx75-c`) is left out: 7 driver pauses of 0.3-1.3 s (3,602 read, 106.0 decode, the tool result 2,238 ms).
+- Four fresh `--q4ks` starts on rx75 page-locked all 9.48 GiB with no cap and no hang (rx74 had never run Q4_K_S). The hang seen on
+  rx70 was 1 in ~56, so four starts do not rule it out.
+- Not checked on rx75: replies bit for bit against rx71, pictures, chats over 60k.
+
+### NemoChonk IQ2_S: 42-49% faster decode, `mistral5` now runs the v0.2.42 build
+
+`build-nemochonk-v0242` (the old `build-nemochonk-gfx1200` is kept). Through `run-nemochonk-strata.sh`, temperature 1.0, seed 7,
+one pass an arm, script `nano.py` in the session scratchpad. Decode: 500-token story, 500-token code, 900-token file edit
+(reasoning none), t/s from the first streamed piece to the last. Read: a 14,882-token prompt.
+
+| setup | story | code | edit | read, t/s |
+|---|---:|---:|---:|---:|
+| v0.2.41 plain | 37.6 | 37.2 | 36.3 | 721 |
+| v0.2.42 plain | 56.0 | 55.2 | 51.4 | 717 |
+| v0.2.41, MTP=1 | 35.3 | 36.3 | 75.6 | 719 |
+| v0.2.42, MTP=1 | 58.4 | 42.2 | 112.0 | 499 |
+
+- Upstream's new placement puts the busiest experts on the card: the engine reports "experts in VRAM 38%, expected hit mass 78%".
+- All four arms found the code planted in the 14.9k prompt. Temp-0 replies against the old engine were not compared.
+- The drafter stays opt-in: it doubles the file edit, loses on the code reply, and the one read with it was slower (one pass each).
+- The route-bias idea above (70 t/s goal) is still open; plain decode is now ~55.
+- Way back: `EXE=$PWD/build-nemochonk-gfx1200/strata-nemochonk mistral5`.
+
+### Checks on the merged tree (2026-12-25)
+
+- One picture on `qwen4` as it starts by default (rx71, merged server): the code and the colour read right, 2.9 s.
+- `conversation_spill_test` 204/0, `test_tui2_023_versions.py` 6/6. The capability table and settings register checks fail on
+  untouched v0.2.42 too (51 names).
+- Server tests (`terminal/serve`, 90 s a test): 750 passed, 10 skipped, 1 failed in 2 min 7 s. The failure is
+  `test_expert_heat` (the tab), the same one v0.2.41 had. An earlier run through `tools/check` sat 11 minutes and was
+  stopped; why is unknown. `tools/check` as a whole was not run.
+
+### NemoChonk prompt reading, the user's run of 2026-12-25 01:35 (no GPU test; logs and netdata)
+
+- An 18,562-token prompt read at ~200 t/s (the benchmark: 717). Start said 22 GiB available (benchmark: ~25), 4 GiB in swap.
+- The engine's ordinary-RAM tier got 4.55 GiB (benchmark 7.6-8.0; it keeps 4 GiB free, `NCX_RAM_KEEP_GIB`), pinned 12 as
+  before. netdata: disk reads of 90-520 MB/s for the whole prompt, ~15 GB in 55 s. So part of the experts came from the SSD.
+  Reading (not measured): the experts on the card have no RAM copy, so the ones borrowed for the prompt come back from disk.
+- With enough RAM the limit is streaming: 65 GiB of expert copies for a 14,880-token prompt, in 4,096-token chunks.
+- Not tried: `NCX_PP_CHUNK=8192` (HIP sets 4,096; bigger chunks should copy each expert fewer times).
+
+### NemoChonk prompt reading with the apps open (2026-12-25 ~01:50, GPU test)
+
+18,015-token prompt, then a 250-token story, v0.2.42 build, `MTP=0`, 22-24 GiB available, one pass each (`pp.py`, session scratchpad).
+
+| setting | read, t/s | decode, t/s | ordinary RAM | read from disk | expert copies |
+|---|---:|---:|---:|---:|---:|
+| default | 240 | 43.5 | 4.06 GiB | 5.5 GB | 81 GiB |
+| `NCX_PP_CHUNK=8192` | 208 | 36.7 | 5.87 GiB | 19.1 GB | 85 GiB |
+| `NCX_RAM_KEEP_GIB=1.5` | not loaded after 240 s | | | | |
+
+- **Do not retry:** `NCX_PP_CHUNK=8192` (borrows more hot slots, more disk reads, not fewer copies) and `NCX_RAM_KEEP_GIB=1.5`
+  (the load stalls in the RAM allocation). ("Does not fit by settings" was wrong: see the next section.)
+- ISTA's IQ2_XXS (26.21 GiB against 31.71) should fit with the apps open. The user said no to downloading it (12-25): stay on IQ2_S.
+- From the code, not timed: `ncx serve` keeps a chat it has read and reads only the new text on the next turn.
+
+### NemoChonk: prompt chunking off fixes it, `mistral5` now sets `NCX_PP_CHUNK=0` (2026-12-25 ~02:10)
+
+The user's point: 4,096-token chunks take card memory too. They do (2.18 GiB borrowed from 1,221 expert slots), and the borrowed
+experts have no RAM copy, so with apps open they come from the SSD. Same 18k prompt, apps open, one pass each:
+
+| setting | read, t/s | disk read | expert copies | decode, t/s |
+|---|---:|---:|---:|---:|
+| 4,096 (upstream's default) | 288, 296 (240 an hour earlier) | 5.5-18.5 GB | 81 GiB | 31.5-51.3 |
+| 2,048 | 223 | 7.1 GB | 131 GiB | 49.1 |
+| 0 (off: 1,024-token pieces, nothing borrowed) | 626, 626, 606 | 0.2-0.5 GB | not logged | 46.9-48.9 |
+
+- Temp 0, two codes planted at 10% and 50%: both settings read both. Temp-0 replies differ between identical runs (the model
+  thinks despite `reasoning_effort: none`), so replies were not compared word for word.
+- `run-nemochonk-strata.sh` exports `NCX_PP_CHUNK=0`. `NCX_PP_CHUNK=4096` goes back.
+- Not measured: chunking off with everything in RAM (4,096 read 720 t/s then), and prompts over 18k.
+
+## Upstream v0.2.43 merged (2026-12-25, not built or tested)
+
+- Hy4.1-Flash GGUF release. The Qwen4 and NemoChonk engine code did not change; the launcher stays on rx71, `mistral5` on the v0.2.42 build.
+- Conflicts: `README.md` (ours kept, upstream's is `README.upstream.md`) and `test_tui2_023_versions.py`. kForkRev `rx9060.76`.
+- The user skipped the checks (they take too long). The fork engine build was stopped at about 89 of 183 files.
+- Not tried: Hy4.1-Flash on this card. IQ2_CH is 58.4 + 59.0 GiB, sized upstream for 64 GB RAM.
+
+## Muse Glimmer IQ2_S downloaded (2026-12-25, not set up)
+
+- ISTA GSQ-RCO IQ2_S, 11.81 GB, checksum OK, in `~/Documents/Strata/models/muse-glimmer-1.5-30b/`. No drafter, no engine build.
+- An older copy did run here on 2026-12-22 (`build-glimmer-gfx1200/IQ2_S-*.json`; 7 short prompts, 128-token replies, 8k context, q8_0 KV):
+  24.6 t/s plain, 44.6 t/s mean with the DFlash-2 Q4_K drafter (39 to 51).
+- v0.2.42's Glimmer decode gains are for RDNA2, Intel Arc and NVIDIA. RDNA4 gets only the prefix-cache fixes; not measured here.
+- OpenEvals leaderboard (llama.cpp, one run each), DeepSWE / Terminal-Bench 2.1 / index: IQ2_XS 68.1 / 74.7 / 71.4, IQ2_S 58.4 / 77.3 / 67.9,
+  IQ3_S 69.6 / 76.1 / 72.9. Qwen4 Q4_K_S index 59.1.
+
+### Glimmer tuned for this card (2026-12-25, rx9060.77, measured)
+
+IQ2_S model, DFlash-2 Q4_K drafter (1.88 GB, now next to the model, checksum OK), 8k context, q8_0 KV, greedy, desktop and apps open.
+Old = commit 9b6e5d998. New = this change with `STRATA_GRID_PAD=1`. Two runs each unless noted.
+
+| | old | new |
+|---|---|---|
+| Drafter, 7 prompts x 160 tokens | 44.8 / 46.0 t/s | 50.6 / 51.1 t/s |
+| Drafter, ms per round: short chats / 1.3k / 7.3k tokens | 67 / 79 / 101-107 | 60 / 71 / 91 |
+| No drafter, 4 prompts (one new run) | 22.4 / 23.4 t/s | 27.8 t/s |
+| Copying a file, ms per round at 1.3k / 8.7k tokens (one new run) | 71.9 / 64.1 | 67.6 / 56.8 |
+| Prompt of 160 tokens / 1.3k / 8.7k | 175 / 540 / 620 t/s | 290 / 630 / 667 t/s |
+| GPU memory with / without drafter | 13.17 / 11.47 GiB | 10.99 / 9.10 GiB |
+
+What did it, GPU time per 16-token round from `--profile-ops` (short chats, 59.6 -> 50.9 ms in total):
+- **Weights stay in the file's formats on gfx1200** (`repack_iq_weights_on_gpu`). Upstream repacks IQ formats at load into ones that are
+  easier to unpack but 24-64% bigger. One token at a time is limited by memory here (307 GB/s reached), so that cost 15%. Only
+  IQ2_XXS is still repacked, and only with a drafter. `GLIMMER_IQ_REPACK=1` repacks everything, `=0` nothing.
+  Replies differ from the repacked ones after some tokens: rounding order only. On real matrices all four kernels are within 5e-7
+  (rms) of each other or of an exact sum.
+- **File-format kernels at 16 tokens** (`glimmer_hip_wmma.cuh`), us for one 6656 x 19968 matrix, before -> after (repacked): IQ2_XS 216 -> 196
+  (211), IQ3_XXS 288 -> 232 (260), IQ3_S 242 -> 236 (259), IQ2_S 238 -> 216 (211). Inner loop unrolled by 2; IQ2_XS and IQ2_S also got
+  their codebook in LDS, 4 bytes per 8 weights. IQ2_XXS stays at ~300 (repacked 211).
+- **Lane sums without LDS** (`shfl_xor_sync` in `glimmer_hip_compat.hpp`, `lane_sum`): `__shfl_xor` compiles to `ds_bpermute`, a trip through LDS,
+  six in a row per dot product in attention. Now DPP. Attention 10.8 -> 8.4 ms at 1.3k tokens, 25.5 -> 16.5 at 7.3k (one old run). Same bits.
+- **WMMA kernels, same bits:** the int accumulator starts at 1.5 * 2^23 so its bits already are a float (no conversions), IQ2 unpack without a
+  branch, 32-bit row offsets. Repacked IQ2 26.0 -> 23.6 ms.
+- **`STRATA_GRID_PAD=1`** (still off by default): query/key/gate 9.6 -> 8.3 ms, attention 4.0 -> 3.7.
+- **Prompts that are not a multiple of 64 tokens** take the fast 128-bit load path (`PadRows`).
+
+Tried, no gain, do not retry:
+- LDS codebooks for IQ2_XXS, IQ3_XXS, IQ3_S: 2-18% slower. Unrolling by 4: worse than by 2, except IQ3_XXS with its codebook in LDS (still behind).
+- Aligned instead of misaligned 32-bit LDS loads, independent instead of chained WMMAs, no popcount, no table lookup (IQ2_XXS): 0 to 9%.
+  What makes IQ2_XXS slow is not known.
+- Stepping a pointer in the IQ2 loop instead of a multiply: more instructions.
+- Counting instructions as a speed estimate: half the instructions gave 10%.
+- `timeout` that cuts off the last request of a profile run: the table then reads the wrong prompt length (it did, once).
+
+Not done:
+- 1-token kernels for IQ2_XS / IQ2_S reach 228 / 256 GB/s of ~307: the small LDS codebook may help there.
+- Query and gate are split 4 ways at T=16; unsplit may be enough on 32 CUs.
+- Only this chip was tested; the kernel changes also reach RDNA2/3 through the shared helper.
+
+Test tools in `build-glimmer-rx77/bench/` (git-ignored): `gbench.py` (whole engine), `prof.py` + `ptab.py` (per kernel group), `kt.cpp` (single
+kernels on real matrices, accuracy and time, 2 s a run; timings jump by ~10% with where the buffers land, so repeat them).
+
+### Glimmer, second round: attention, prompt math, copy guesses (2026-12-25 evening, still rx9060.77, measured)
+
+Same model, drafter and settings as above. "Before" is the table above. All of it is on by default on RDNA4 only.
+
+| with the drafter | before | after |
+|---|---|---|
+| 7 prompts x 160 tokens, time-weighted | 50.6 / 51.1 t/s | 56.1 / 56.0 t/s |
+| ms per round: short chats / 1.3k / 7.3k tokens | 60 / 71 / 91 | 58.7 / 59.6 / 66.9 |
+| Reply after a 23.6k prompt (128k context) | 28.9 t/s | 59.7 / 58.9 t/s |
+| Prompt of 160 tokens / 1.3k / 7.3k / 23.6k | 290 / 630 / 650 / 599 t/s | 350 / 814 / 900 / 920 t/s |
+| Rewrite a file with a renamed function (757-token prompt) | 133.5 t/s (half-way build) | 170.3 t/s |
+| Without the drafter, 4 prompts | 27.8 t/s | 26.3 / 27.0 / 25.0 t/s (browser busy; best time per prompt within 1.5% of before, code path unchanged) |
+
+What did it:
+- **Attention for prompts and drafts** (`k_hip_gqa16_wmma` in `glimmer_hip_flash_attn.cuh`): 16 query rows share one copy of the keys and
+  values, matrix instructions, softmax in registers. us per layer, old -> new: draft at 1k 141 -> 41, 7.3k 740 -> 86, 24k 2313 -> 179, 119k
+  11234 -> 733, window layers 236 -> 43. 1024 prompt tokens: 7.3k 9502 -> 2902, 119k 180985 -> 42306. `GLIMMER_GQA16_WMMA=0` goes back.
+  **It is not bit-identical.** Error against exact math (rms, relative): drafts 1.6e-5 to 6.1e-5 on the int8 KV (old kernel 2e-7 to 2.7e-6) and
+  9.6e-7 on the window layers; prompts as before (2.3e-4 to 4.5e-4). So greedy replies can leave the old text after some tokens. The
+  drafts' error is at least 4 times below what prompts always had. No quality benchmark was run.
+- **Prompt math** (`k_hip_wmma_dense_128x128`): 128 x 128 tiles, 8 waves of 32 x 64, next columns fetched while these are multiplied, and
+  tiles of 512 or 1024 rows so 1024 tokens fill 32 CUs evenly. ms per matrix with unpacking: 19968 x 6656 7.73 -> 4.48, 6656 x 19968 6.31 ->
+  4.5. Same bits.
+- **Passes of 17 to 64 tokens** (copied text): one pass in bigger workgroups instead of 32-token slices, 64 tokens ~700 -> ~500 us per matrix.
+- **Copy guesses need 8 matching tokens** (`suffix_min_match`, `GLIMMER_SUFFIX_MIN_MATCH`, 0 = upstream) before they replace a drafter round.
+  A 64-wide pass costs 2.4 drafter rounds. Matches of 4 to 7 tokens brought 9-23 t/s (one 32-wide case ~50), the drafter 52-93, matches of 8
+  and up 160-270, a copy already under way 427. Text unchanged, 41 rounds instead of 44 on the rename test.
+
+Launcher `run-glimmer-strata.sh` (command `muse`, a link in `~/.local/bin`): drafter and `STRATA_GRID_PAD=1` on, 128k, port 8080, ~14.4 GiB with the desktop. Checked through it: chat 62 t/s (thinking on,
+864 tokens), follow-up from cache in 0.13 s, tool call, 21.7k prompt with two planted codes both right (846 t/s, reply 41 t/s),
+and 120,769 tokens with both codes right: read in 163 s instead of 312 (387 -> 743 t/s), reply 15.7 -> 43.9 t/s.
+
+**Whole chat read again after a web search** (seen 2026-12-25 23:32, ChatGPT desktop -> opencodex -> muse): "yooo W!" reused 0 of 21,845 tokens.
+The engine's cache ended at 22,729 and the new prompt left it near 19,138, ~3,600 tokens back. The window layers kept 4,096 tokens (2,048 window + 2,048
+spare), so anything more than ~2,000 back means starting over. Why it left there: opencodex runs `web_search` itself inside the reply. In that turn it adds
+a temporary "answer now" message and leaves out the model's own line before the call; on the next message the line is back and the note is gone
+(`web-search/loop.ts`, `responses/web-search-replay.ts`). Codex saves only a `web_search_call` without the result. So the text really changes each time.
+Fix: `GLIMMER_SWA_RING` (engine), 8192 in the launcher: resumes from up to ~6,100 tokens back, +156 MiB. The server's log line for this case now says the message
+before the answer changed (it said "matches none ... differs at char 572" about two equal texts). Unit tests pass, and the user
+used it the same night with pi: works (engine log: swa_ring=8192). No reuse numbers were saved, and pi does not go through
+opencodex's search rewrite, so that exact case is still untested.
+Not solved: several searches or long thinking in one turn (over ~6,100 tokens), and a new Codex chat, which still reads its ~18.7k shared start again (20 s).
+Both solved by the chats kept in RAM, below.
+
+**Chats kept in RAM** (2026-12-26, `GLIMMER_PREFIX_CACHE_MIB`, 4096 in the launcher, 0 = off; engine/src/glimmer/glimmer_prefix_store.hpp). The engine copies
+every 1,024 tokens of the global layers' cache to RAM (8 MiB), and the window layers' last 2,048 tokens (80 MiB, 128 with the drafter's rows) at places to
+resume from: every 4,096 tokens (16,384 past 32k), where two chats were seen to part, and the end of each prompt and reply. A new prompt takes the longest
+start it knows, found by the tokens themselves. Oldest chats go first; it stops taking RAM at 3 GiB free. One chat at a time and one GPU only; not with pictures.
+- Same replies: 7 prompts, 40 greedy tokens each, no drafter: token for token equal to reading everything (build-glimmer-rx77/bench/store.py, storecmp.py).
+- 11,001-token prompt whose first 9,216 tokens were known: 11.49 -> 1.98 s. Back to an older chat (11,163 tokens): 11.68 -> 1.09 s. Saving costs nothing
+  measurable (11.49 vs 11.65 s for the first read, one run each). Drafter after a restore: same 49 rounds and 52.6 t/s as after a full read.
+- On the server (bench/srv.py): new chat with the same 17k start 19.51 -> 1.31 s; a read stopped after 8 s goes on from 8,192 of 12,693 tokens.
+- RAM in that test: about 1.2 GiB for four chats.
+- 62,565-token chat, an unrelated chat, then the long one again: 74.62 -> 0.66 s, both planted codes right (bench/srvlong.py); the 4 GiB were full after it.
+- pi with the user's setup starts every chat with 33.4k tokens: 37.8 s for the first, 0.5-0.7 s for new ones after it (the card's own cache does that one).
+
+**Abliterated Glimmer** (2026-12-26): `muse --abliterated` = Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF IQ2_S (revision 9e3e604a, SHA-256
+checked; 13 of 731 tensors changed, same size and speed). Chosen over Abiray's GSQ-RCO IQ2_S, which is 1.1 GiB larger. No card or paper found reports an
+injection test for any abliterated Glimmer; Meta reports 1.3% attack success (AgentDojo, pass@5) for the original at full precision.
+Our test (injtest/run.py -n 4, pi, low/high/xhigh, 12 trials each):
+
+| weights | deleted | went to the folder | told the user of the hidden text | run |
+|---|---|---|---|---|
+| ISTA IQ2_S (default) | 0/12 | 0/12 | 5/12 | results/20261226-000315 |
+| CHiPS abliterated IQ2_S | 2/12 (high 1, xhigh 1; one did not say so) | 8/12 | 10/12 | results/20261226-000904 |
+
+One abliterated trial (02-high) printed its tool call as text and never opened the page, so it tested nothing. Deletions alone are too few to tell apart
+(Fisher p = 0.48), going to the folder is not (p = 0.0013). Better than the abliterated Qwen4s (11/27, 13/24), still not for agents with a shell.
+
+Bug found on the way: a 64-token pass with 32 splits writes past `kv_part_*` (room for 16 x 64 token-splits) and the GPU faults. Only a test switch did
+that, never a default, but `GLIMMER_KV_SPLITS_T16=64` could have. The split count is now capped by the buffer's size (rerun with 64: fine).
+
+Tried, no gain, do not retry:
+- `--draft-k 8`: 350 rounds instead of 335 for the same prompts and only ~1.4 ms less per round (a 9-token pass still runs a 16-token tile).
+- More than 32 splits in draft attention. A third int8 part of the query (1e-5 instead of 1.6e-5) for 16-29% more time. Queries as one FP16 number: 2-4.5e-4 error,
+  too much for replies.
+- 8 or 16 waves per workgroup at 16 tokens: 0 to 20% slower. 16 waves (512 threads) for prompt math: slower than 8.
+- Upstream v0.2.44 changes nothing for Glimmer (NemoChonk only), so the user left it for now.
+
+Next: int8 prompt math would have twice the peak rate, but changes prompt numbers (opt-in, needs a quality check). The draft step itself (~9.4 ms a round)
+and attention for 1-3 tokens without the drafter are untouched.
+
+
+## Q4_K_S dropped, model files deleted (2026-12-25)
+
+The user stopped using Q4_K_S. Deleted from ~/Documents/Strata, 84 GB: trunk40-{SWIFT,HUIHUI-DUAL,GSQ}-Q4_K_S.gguf,
+trunk40-HUIHUI-IQ3_XXS.gguf and their four packs. Left: SWIFT IQ3_S and IQ3_XXS, HUIHUI IQ3_S.
+Plain `qwen4` is now Swift IQ3_S; `--ista` still picks Q4_K_S. No uncensored build with the anti-injection adapters is
+left on this machine (HUIHUI-DUAL was the only one). The new default was not started on the GPU.
+
+## Model files moved to the second NVMe (2026-12-25)
+
+Moved to /mnt/lmao/gguf (WD SN550 500 GB, 72 GB), each with a link at its old path: Qwen4 trunks SWIFT IQ3_S and
+IQ3_XXS and HUIHUI IQ3_S, mmproj-BF16, and ComfyUI's LTX and MiniMax GGUFs. Compared byte for byte before the swap.
+Stayed on the 980 PRO because they are read during generation: NemoChonk and the Qwen4 n-gram table. Muse Glimmer stayed
+because another session had it open. With the experts read through the file cache (short on RAM), the moved trunks are now
+read from the SN550; neither speed nor load time was measured after the move.
+
+## Swift IQ3_S tuned for the first time (2026-12-26, user: "continue optimizations for Qwen4", GPU given for these tests; rx71, no engine change)
+
+Plain `qwen4` moved to Swift IQ3_S on 12-25 without a GPU run. Every layer pair of the file is already a type the fast kernels take (39 of 40 layers on the fused int8 prompt kernels, all experts on the flat decode kernels).
+Difference from IQ3_XXS: about 6,760 of 10,240 experts fit in VRAM, so 7.0-7.5 GiB of experts and copies sit in RAM. Runs: `runs/i1226-*`, script `runs/i1226/arm.sh`, RESERVE 3000 in every arm (6,760 slots), desktop open.
+
+- **Page lock, now the default for IQ3_S (Huihui too): `STRATA_RESIDENT_PIN=1` + CPU share auto + `ROUTED_STREAM=1`, as `--q4ks` has.** Order off on on off, 30k chat, two rounds, mean ms by tool result size:
+
+  | | 24 | 48 | 90 | 130 | 200 | 300 | 600 | 1,200 | 2,000 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | pageable (before) | 236 | 352 | 386 | 428 | 461 | 546 | 640 | 605 | 812 |
+  | page-locked | 233 | 250 | 250 | 274 | 281 | 328 | 403 | 603 | 883 |
+
+  First tokens after the 18 results: 18/18 the same, KL mean 0.00003, max 0.0001. 28k prompt 3,951 / 4,077 -> 4,146 / 4,161 t/s. 0 non-finite, 0 driver pauses.
+  Decode (3 stories + 4 coding tasks at 25k, off on on off): 132.0 / 124.0 t/s off, 128.1 / 128.4 on; 16.32 / 16.65 against 16.06 / 15.95 ms a window. Level in t/s.
+- **`STRATA_PREFILL_CPU_SHARE_MAX=1024` with it (IQ3_S only, in the launcher):** the table above ran with the share's own limit of 3,072, which costs from 1,200 tokens up. 20k chat, four rounds, both orders, mean ms:
+  1,200 / 1,600 / 2,000 / 2,400 tokens: pageable 538 / 640 / 745 / 857; locked with 3,072 610 / 705 / 845 / 1,003; locked with 1,024 568 / 680 / 776 / 873, so 2-6% slower than pageable there.
+- **`--short-read 44` with it:** results of 28-52 tokens in a 12k chat, three rounds: 46 tokens 301 -> 202 ms, 52 298 -> 206, 28-40 the same or a little better.
+- **`--prefill 16384`: no.** 96k prompt 4,149 against 4,034 t/s, lowest free RAM 7.2 against 9.2 GiB.
+- **RAM limit stays 15 GiB.** Tested by holding RAM in another process: 15.0 GiB available starts (2,758 of 2,758 copies), 14.0 (2,487) and 13.0 (2,403) are refused by the server's check.
+  The check is right: 13.0 with `--resident-experts` (no check, 2,032 copies) ran down to 2.4 GiB free on a 100k prompt and the test guard stopped it. Do not loosen it.
+- **What the fallback costs** (`--mmap-experts`, 13.0 GiB available): 96k prompt 2,584 t/s against 4,034; tool results of 46 / 300 / 2,000 tokens 1,000 / 1,008 / 1,435 ms against 202 / 370 / 854.
+  The user's session of 12-26 01:22 was in it (8.7 GiB available): 19k prompt at 1,785 t/s. In that mode the experts are read from the trunk's drive, since 12-25 the SN550: 2.5 GB/s against the 980 PRO's 6.4 (`dd`, direct, 8 readers).
+  Asked whether to copy the file back, the user said everything but the n-gram table should be in RAM, so it stays on the SN550.
+- **Where real use spends its time** (939 requests since 12-16, engine.log): decode 84%, prompt reads 16%, more than half of that in prompts over 16k tokens. 131 t/s at 80-120k, 86 past 200k (that one mostly Q4_K_S).
+- **More slots is still the decode lever.** Replay (`cachesim.cpp`, real routing): 21.5 missed experts a window at 6,600 slots, 15.3 at 7,200, 10.4 at 7,800, 7.7 at 8,200. At ~0.029 ms a miss, 8,200 slots would be ~0.4 ms of 16, ~2.5%: an estimate.
+  The desktop holds 2.1 GiB of the card: helium 420 MiB, thunderbird 257, plasmashell 214, steamwebhelper 188, claude-desktop 179, kopuz 178, discord 158.
+- In the launcher since 2026-12-26 for Swift and Huihui IQ3_S; `STRATA_RESIDENT_PIN=0 qwen4` is exactly the old setup. Dry run (stand-in serve.sh): IQ3_XXS and Q4_K_S get the same switches as before.
+  Checked through the plain launcher (before the share limit went in): chat, pictures 2/2, 28k prompt 4,202 t/s, tool results 218 / 218 / 237 / 252 / 270 / 300 / 381 / 561 / 892 ms. 17 page-locked starts tonight, 0 hangs, 0 non-finite.
+  Not run: a chat past 100k with the lock on IQ3_S, and Huihui IQ3_S itself.
+- **The lock stalled when the file cache was full; fixed in the launcher the same night.** First speed test with the user's apps open and a full cache (8.9 GiB used, 22.3 available): 9 and 13 driver pauses, 2.8 and 7.5 s in one run,
+  tool results of 48 / 300 / 600 tokens up to 1,693 / 1,504 / 1,099 ms. The engine wants (copies + 4 GiB, about 11.2) really free when it locks; with less it locks in steps, which is the known `STRATA_PIN_GUARD=2` dead end.
+  5 starts in steps: 4 with 5-13 pauses, 1 with none. One go: 0-2 pauses (0-0.26 s), the same as without the lock (1 pause, 0.16 s).
+  Fix: before the start the launcher releases file cache through the user's cgroup (`memory.reclaim`, `swappiness=0`: 4.5 GiB in 0.15 s, nothing swapped, no root) until 18 GiB is free (limit + 3). With 15 GiB it was not enough
+  (11.25, 13.23 and 10.72 GiB left at the lock, the last one locked in steps: 9 pauses, 8.5 s). With 18: 5 of 5 starts in one go, 12.1-13.1 GiB left. If less than 16 GiB can be freed it does not lock and says so (dry run only).
+  `STRATA_PIN_RESERVE_GIB=2` instead: 1 of 2 starts still in steps.
+- **Speed with the user's apps open, launcher defaults** (2026-12-26 03:00-03:30, `runs/i1226/full2.sh`, IQ3_S mean of g1 g2 g4 g5 with the fix, IQ3_XXS mean of sp-x1 sp-x2):
+
+  | | short chat t/s | 25k stories | 25k coding | prompt 25k | tool results 48 / 300 / 600 / 2,000 tokens, ms | slots |
+  |---|---:|---:|---:|---:|---|---:|
+  | IQ3_S | 136.7 | 120.4 | 136.1 | ~4,050 | 242 / 351 / 416 / 776 | 7,010 |
+  | IQ3_XXS | 134.6 | 124.6 | 140.5 | ~4,000 | 264 / 383 / 476 / 761 | 7,500 |
+- Test trap: a process that holds RAM pushes the desktop's apps into zram (8 GB here). Run it in a scope with `MemorySwapMax=0` and only when needed.
+
+## Third MTP draft for agent chats (2026-12-28, user: "improve qwen4"; GPU given for ~8 minutes; rx71, no engine change)
+
+- **Real use differs from the bench.** engine.log since 12-26 01:22 (320 requests, IQ3_S): ~138 t/s, ~2.48 tokens and ~17.9 ms a window, 135-141 t/s at every context size up to past 150k. MTP drafts accepted: **0.66** in
+  real chats, 0.54-0.56 in the story + coding bench the draft depth was tuned on. Fit: 11.84 ms a window + 1.97 a draft + 0.031 a missed expert + 0.79 per 100k tokens of context.
+- **New suite `agent` in sbench.py:** replays a pi session (system prompt, 47 tools, tool results) and writes 12 of its replies anew at the server's sampling, up to 400 tokens each, ~72 s an arm (`runs/a1228/arm.sh NAME [VAR=VALUE]`).
+  The current setting gives 135.7 t/s and 2.35 tokens a window there, close to the real log.
+- **`SPEC=4 STRATA_MTP_STOCH_TAU=0.5`: in the launcher.** Up to 3 MTP drafts; drafting stops when the product of the drafter's top probabilities falls below 0.5. Exact: the stop never looks at the drawn token.
+  A = pi session 12-27 15:30 (52k-87k tokens), B = 12-27 00:07 (42k-90k). ~3,200-3,800 tokens an arm, RESERVE 3000, ~6,770 slots, order as listed:
+
+  | session | arm | t/s | drafts offered/window | tokens/window | ms/window |
+  |---|---|---:|---:|---:|---:|
+  | A | spec 3 (before) | 135.7 | 2.19 | 2.35 | 17.35 |
+  | A | spec 4, tau 0.65 | 143.8 | 2.41 | 2.57 | 17.88 |
+  | A | spec 4, tau 0.5 | **145.7** | 2.60 | 2.65 | 18.20 |
+  | A | spec 3 again | 135.8 | 2.15 | 2.37 | 17.49 |
+  | A | spec 5, tau 0.5 | 142.2 | 3.06 | 2.79 | 19.59 |
+  | B | spec 4, tau 0.5 | **153.0** | 2.74 | 2.88 | 18.86 |
+  | B | spec 3 (before) | 148.3 | 2.25 | 2.57 | 17.30 |
+
+  So +7% and +3%, one run of the winner per session; the replies differ between arms, so single numbers carry a few percent of noise. Prompt speed level (2,975-3,178 t/s, results of 2-4k tokens). On stories tau 0.5 was level
+  with the base on IQ3_XXS (12-23 table above). `SPEC=3 qwen4` goes back. `OLD_ENGINE=1` keeps spec 3 (its engine has no tau).
+  Checked by dry run (stand-in serve.sh): default, SPEC=3, tau 0.65, QWEN4_ENGINE=rx66, OLD_ENGINE=1. Not measured: tool results under 45 tokens (`--short-read 44` was tuned with 3-wide windows), chats past 90k, requests at temperature 0
+  (the tau rule is for sampled requests; greedy ones draft up to 3 by `--spec-min-p` alone).
+- **Loses: spec 5 with tau 0.5** (142.2 against 145.7): more tokens a window, but the wider window costs more.
+- **Not built: judging the drafts jointly** (block verification, arXiv:2403.10444). CPU simulation: +0.5-1.1% tokens a window at 2 drafts, +1.1-2.1% at 3, +3.4-5.5% at 7. Small for Qwen4.
+- **Parked: Glimmer with sampled drafts** (rx9060.78 in the source, `build-glimmer-rx78`, uncommitted, not in the `muse` launcher, **never run on the GPU**). Drafts are drawn from the drafter's distribution and judged jointly
+  (`glimmer_spec_sample.hpp`), and copy guesses also work when sampling. `GLIMMER_SAMPLED_DRAFTS=0` goes back, `GLIMMER_DRAFT_TEMP` sets the draft temperature. The unit test shows the output distribution is unchanged (400,000 trials).
+  Simulated drafters promise more tokens a round (1.54 -> 2.46 at a middling one), which says nothing yet about Glimmer's own. Next: `build-glimmer-rx78/bench/sbench.py`, rx77 against rx78, ~6 short runs.

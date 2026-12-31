@@ -238,6 +238,20 @@ using WmmaBF16 = WmmaWave32<__hip_bfloat16>;
 using WmmaF16  = WmmaWave32<__half>;
 using s8_frag_t = typename WmmaS8::frag_t;
 
+// A dot product's accumulator starts at wmma_acc0() and is read with wmma_f32(). On gfx12 the start is the bit pattern of
+// 1.5 * 2^23: a sum within +-2^22 (here at most 32 x 128 x 128) then already is the float 12582912 + sum, and one
+// subtraction gives exactly what the int -> float conversion gave. Subtractions pair up two to an instruction, conversions do not.
+#if GLIMMER_HIP_IS_GFX12
+static constexpr int kAcc0 = 0x4B400000;
+__device__ __forceinline__ float wmma_f32(int v) { return __int_as_float(v) - 12582912.0f; }
+#else
+static constexpr int kAcc0 = 0;
+__device__ __forceinline__ float wmma_f32(int v) { return static_cast<float>(v); }
+#endif
+__device__ __forceinline__ i32x8_t wmma_acc0() {
+    return i32x8_t{kAcc0, kAcc0, kAcc0, kAcc0, kAcc0, kAcc0, kAcc0, kAcc0};
+}
+
 __device__ __forceinline__ uint8_t ksigns_iq2xs_dev(uint32_t k) {
     return static_cast<uint8_t>(k | ((static_cast<uint32_t>(__popc(k)) & 1u) << 7));
 }
@@ -267,6 +281,37 @@ __device__ __forceinline__ void iq_grid64_signed(uint64_t gval, uint8_t sgn, int
 // 1. Unified Zero-Bank-Conflict Zero-Barrier Zero-Spill Wave32 INT8 WMMA
 //    for ALL 13 256-elem Superblock Quants (with optional Split-K!)
 // ============================================================================
+
+// IQ2_XS and IQ2_S codebooks in LDS (gfx12), 8 weights in 4 bytes: magnitudes 8 / 25 / 43 become codes 0 / 1 / 2 (grid
+// byte >> 4), weights 0..3 in the low and 4..7 in the high nibble of each byte. iq2_unpack4 adds the signs to the code and
+// looks both up in one v_perm. 6-10% faster on an RX 9060 XT; the other IQ formats lost speed with their tables in LDS.
+#if GLIMMER_HIP_IS_GFX12
+#define GLIMMER_UNROLL2_GFX12 _Pragma("unroll 2")
+#else
+#define GLIMMER_UNROLL2_GFX12 _Pragma("nounroll")
+#endif
+
+template <int QT> struct IqTable { static constexpr int kEntries = 0; };
+#if GLIMMER_HIP_IS_GFX12
+template <> struct IqTable<17> { static constexpr int kEntries = 512; };
+template <> struct IqTable<22> { static constexpr int kEntries = 1024; };
+
+template <int QT>
+__device__ __forceinline__ uint32_t iq_table_entry(int i) {
+    uint64_t g;
+    if constexpr (QT == 17) g = __ldg(&iq::c_iq2xs_grid[i]);
+    else                    g = __ldg(&iq::c_iq2s_grid[i]);
+    return ((static_cast<uint32_t>(g) >> 4) & 0x03030303u) | (static_cast<uint32_t>(g >> 32) & 0x30303030u);
+}
+
+// sign4: one sign bit per weight in bits 0..3, moved to bit 2 of the weight's byte.
+__device__ __forceinline__ int iq2_unpack4(uint32_t codes, uint32_t sign4) {
+    return hip_dev::rp_q3_unpack4((codes & 0x03030303u) | ((sign4 * 0x00810204u) & 0x04040404u));
+}
+__device__ __forceinline__ s8_frag_t iq2_unpack8(uint32_t entry, uint8_t sgn) {
+    return WmmaS8::pack2(iq2_unpack4(entry, sgn & 0xFu), iq2_unpack4(entry >> 4, static_cast<uint32_t>(sgn) >> 4));
+}
+#endif
 
 template <int QT> struct Quant256Traits;
 template <> struct Quant256Traits<10> { static constexpr int kBlockBytes = 84;  static constexpr bool kNeedsXs16 = true;  static constexpr bool kNeedsXs32 = false; static constexpr bool kAllowNt4 = true;  }; // Q2_K
@@ -312,7 +357,7 @@ __device__ __forceinline__ void accum_sub32(
         const int tok_row = nt * 16 + l16;
         const s8_frag_t ax0 = WmmaS8::load_lds(&s_xq[tok_row][sb32 * 32 + 0], hi);
         const s8_frag_t ax1 = WmmaS8::load_lds(&s_xq[tok_row][sb32 * 32 + 16], hi);
-        i32x8_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32x8_t dot = wmma_acc0();
         dot = WmmaS8::mma(ax0, bw0, dot);
         dot = WmmaS8::mma(ax1, bw1, dot);
 #pragma unroll
@@ -320,9 +365,9 @@ __device__ __forceinline__ void accum_sub32(
             const int tm = nt * 16 + wmma_d_row(i, hi);
             const float dx = s_dx[sb32][tm];
             if constexpr (HasBias) {
-                acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), fmaf(bias, s_xs32[sb32][tm], acc[nt][i]));
+                acc[nt][i] = fmaf(scale * dx, wmma_f32(dot[i]), fmaf(bias, s_xs32[sb32][tm], acc[nt][i]));
             } else {
-                acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), acc[nt][i]);
+                acc[nt][i] = fmaf(scale * dx, wmma_f32(dot[i]), acc[nt][i]);
             }
         }
     };
@@ -349,15 +394,15 @@ __device__ __forceinline__ void accum_pair16(
         const int tok_row = nt * 16 + l16;
         const s8_frag_t ax0 = WmmaS8::load_lds(&s_xq[tok_row][sb32 * 32 + 0], hi);
         const s8_frag_t ax1 = WmmaS8::load_lds(&s_xq[tok_row][sb32 * 32 + 16], hi);
-        i32x8_t d0 = {0, 0, 0, 0, 0, 0, 0, 0};
-        i32x8_t d1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32x8_t d0 = wmma_acc0();
+        i32x8_t d1 = wmma_acc0();
         d0 = WmmaS8::mma(ax0, bw0, d0);
         d1 = WmmaS8::mma(ax1, bw1, d1);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int tm = nt * 16 + wmma_d_row(i, hi);
             const float dx = s_dx[sb32][tm];
-            const float v = fmaf(sc0, static_cast<float>(d0[i]), sc1 * static_cast<float>(d1[i]));
+            const float v = fmaf(sc0, wmma_f32(d0[i]), sc1 * wmma_f32(d1[i]));
             if constexpr (HasBias) {
                 const float bv = fmaf(b0, s_xs16[sb32 * 2 + 0][tm], b1 * s_xs16[sb32 * 2 + 1][tm]);
                 acc[nt][i] = fmaf(dx, v, acc[nt][i] + bv);
@@ -389,16 +434,16 @@ __device__ __forceinline__ void accum_sub16(
     for (int nt = 0; nt < NT; ++nt) {
         const int tok_row = nt * 16 + l16;
         const s8_frag_t ax = WmmaS8::load_lds(&s_xq[tok_row][sb16 * 16], hi);
-        i32x8_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32x8_t dot = wmma_acc0();
         dot = WmmaS8::mma(ax, bw, dot);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int tm = nt * 16 + wmma_d_row(i, hi);
             const float dx = s_dx[sb32][tm];
             if constexpr (HasBias) {
-                acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), fmaf(bias, s_xs16[sb16][tm], acc[nt][i]));
+                acc[nt][i] = fmaf(scale * dx, wmma_f32(dot[i]), fmaf(bias, s_xs16[sb16][tm], acc[nt][i]));
             } else {
-                acc[nt][i] = fmaf(scale * dx, static_cast<float>(dot[i]), acc[nt][i]);
+                acc[nt][i] = fmaf(scale * dx, wmma_f32(dot[i]), acc[nt][i]);
             }
         }
     }
@@ -416,35 +461,32 @@ struct WaveWeightBuf {
     uint32_t v[8][kTotalP];
 };
 
+// `base` is the same for the whole wave and w_off[p] fixed for the whole kernel (row p's byte offset + this lane's word),
+// so each load is one scalar base + 32-bit offset: no 64-bit adds per superblock.
 template <int BBYTES>
 __device__ __forceinline__ void prefetch_wave_weights(
-    WaveWeightBuf<BBYTES>& buf,
-    const uint8_t* const (&w_ptrs)[8],
-    size_t blk_off, int lane) {
+    WaveWeightBuf<BBYTES>& buf, const uint8_t* base, const uint32_t (&w_off)[8], int lane) {
     constexpr int FULL_PASSES = WaveWeightBuf<BBYTES>::kFullPasses;
     constexpr int REM_WORDS   = WaveWeightBuf<BBYTES>::kRemWords;
     const int w_col = lane & 15;
 #pragma unroll
     for (int fp = 0; fp < FULL_PASSES; ++fp) {
-        const size_t off = blk_off + static_cast<size_t>(fp * 64 + w_col * 4);
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
-            buf.v[p][fp] = ld_g_u32_a2(w_ptrs[p] + off);
+            buf.v[p][fp] = ld_g_u32_a2(base + w_off[p] + fp * 64);
         }
     }
     if constexpr (REM_WORDS > 0) {
         const int tail_off = FULL_PASSES * 64 + w_col * 4;
         if (tail_off + 4 <= BBYTES) {
-            const size_t off = blk_off + static_cast<size_t>(tail_off);
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
-                buf.v[p][FULL_PASSES] = ld_g_u32_a2(w_ptrs[p] + off);
+                buf.v[p][FULL_PASSES] = ld_g_u32_a2(base + w_off[p] + FULL_PASSES * 64);
             }
         } else if (tail_off + 2 <= BBYTES) {
-            const size_t off = blk_off + static_cast<size_t>(tail_off);
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
-                buf.v[p][FULL_PASSES] = static_cast<uint32_t>(ld_g_u16(w_ptrs[p] + off));
+                buf.v[p][FULL_PASSES] = static_cast<uint32_t>(ld_g_u16(base + w_off[p] + FULL_PASSES * 64));
             }
         }
     }
@@ -474,12 +516,10 @@ __device__ __forceinline__ void commit_wave_weights(
 }
 
 template <int BBYTES, int W_STRIDE>
-__device__ __forceinline__ void stage_wave_weights_ptrs(
-    uint32_t (&s_w)[16][W_STRIDE],
-    const uint8_t* const (&w_ptrs)[8],
-    size_t blk_off, int lane) {
+__device__ __forceinline__ void stage_wave_weights(
+    uint32_t (&s_w)[16][W_STRIDE], const uint8_t* base, const uint32_t (&w_off)[8], int lane) {
     WaveWeightBuf<BBYTES> buf;
-    prefetch_wave_weights<BBYTES>(buf, w_ptrs, blk_off, lane);
+    prefetch_wave_weights<BBYTES>(buf, base, w_off, lane);
     commit_wave_weights<BBYTES, W_STRIDE>(s_w, buf, lane);
 }
 
@@ -491,6 +531,7 @@ __device__ __forceinline__ void eval_sb256_lds(
     const float (&s_dx)[8][NT * 16],
     const float (&s_xs32)[XS32_R][NT * 16],
     const float (&s_xs16)[XS16_R][NT * 16],
+    const uint32_t (&s_iq)[IqTable<QT>::kEntries + 1],
     int l16, int hi) {
 
     if constexpr (QT == 12) {
@@ -787,7 +828,7 @@ __device__ __forceinline__ void eval_sb256_lds(
         const float d = lds_f16(blk);
         const uint8_t* qs = blk + 2;
         const uint8_t* ss = blk + 66;
-#pragma nounroll
+GLIMMER_UNROLL2_GFX12
         for (int ib = 0; ib < 8; ++ib) {
             const uint32_t aux = lds_u32_a2(ss + ib * 4);
             const float dl = d * (0.25f + 0.5f * static_cast<float>(aux >> 28));
@@ -822,7 +863,7 @@ __device__ __forceinline__ void eval_sb256_lds(
         const uint8_t* qh  = blk + 66;
         const uint8_t* sgn = blk + 74;
         const uint32_t scw = lds_u32_a2(blk + 106);
-#pragma nounroll
+GLIMMER_UNROLL2_GFX12
         for (int ib = 0; ib < 8; ++ib) {
             const float dl = d * static_cast<float>(1 + 2 * static_cast<int>((scw >> (4 * ib)) & 0x0Fu));
             const uint8_t hb = qh[ib];
@@ -889,7 +930,7 @@ __device__ __forceinline__ void eval_sb256_lds(
         const float d = lds_f16(blk);
         const uint8_t* qs = blk + 2;
         const uint8_t* sc = blk + 66;
-#pragma nounroll
+GLIMMER_UNROLL2_GFX12
         for (int ib = 0; ib < 8; ++ib) {
             const uint8_t scb = sc[ib];
             const float dl0 = d * (0.125f + 0.25f * static_cast<float>(scb & 0x0Fu));
@@ -898,11 +939,9 @@ __device__ __forceinline__ void eval_sb256_lds(
             const int l0 = hi, l1 = hi + 2;
             const uint16_t qw0 = lds_u16(qs + (ib * 4 + l0) * 2);
             const uint16_t qw1 = lds_u16(qs + (ib * 4 + l1) * 2);
-            int w00, w01, w10, w11;
-            iq_grid64_signed(__ldg(&iq::c_iq2xs_grid[qw0 & 511u]), ksigns_iq2xs_dev(qw0 >> 9), w00, w01);
-            iq_grid64_signed(__ldg(&iq::c_iq2xs_grid[qw1 & 511u]), ksigns_iq2xs_dev(qw1 >> 9), w10, w11);
             accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
-                                    WmmaS8::pack2(w00, w01), dl0, 0.0f, WmmaS8::pack2(w10, w11), dl1, 0.0f);
+                                    iq2_unpack8(s_iq[qw0 & 511u], ksigns_iq2xs_dev(qw0 >> 9)), dl0, 0.0f,
+                                    iq2_unpack8(s_iq[qw1 & 511u], ksigns_iq2xs_dev(qw1 >> 9)), dl1, 0.0f);
 #else
             int w[8];
 #pragma unroll
@@ -923,7 +962,7 @@ __device__ __forceinline__ void eval_sb256_lds(
         const uint8_t* sgn = blk + 34;
         const uint8_t* qh  = blk + 66;
         const uint8_t* sc  = blk + 74;
-#pragma nounroll
+GLIMMER_UNROLL2_GFX12
         for (int ib = 0; ib < 8; ++ib) {
             const uint8_t scb = sc[ib];
             const uint8_t hb  = qh[ib];
@@ -933,11 +972,9 @@ __device__ __forceinline__ void eval_sb256_lds(
             const int l0 = hi, l1 = hi + 2;
             const uint32_t i0 = static_cast<uint32_t>(qs[ib * 4 + l0]) | (((static_cast<uint32_t>(hb) >> (2 * l0)) & 3u) << 8);
             const uint32_t i1 = static_cast<uint32_t>(qs[ib * 4 + l1]) | (((static_cast<uint32_t>(hb) >> (2 * l1)) & 3u) << 8);
-            int w00, w01, w10, w11;
-            iq_grid64_signed(__ldg(&iq::c_iq2s_grid[i0]), sgn[ib * 4 + l0], w00, w01);
-            iq_grid64_signed(__ldg(&iq::c_iq2s_grid[i1]), sgn[ib * 4 + l1], w10, w11);
             accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
-                                    WmmaS8::pack2(w00, w01), dl0, 0.0f, WmmaS8::pack2(w10, w11), dl1, 0.0f);
+                                    iq2_unpack8(s_iq[i0], sgn[ib * 4 + l0]), dl0, 0.0f,
+                                    iq2_unpack8(s_iq[i1], sgn[ib * 4 + l1]), dl1, 0.0f);
 #else
             int w[8];
 #pragma unroll
@@ -1086,18 +1123,14 @@ __device__ __forceinline__ void eval_sb256_lds(
             const uint32_t u1 = lds_u32_a4(blk + ib * 12 + 4);
             const uint32_t u2 = lds_u32_a4(blk + ib * 12 + 8);
 #if GLIMMER_HIP_IS_GFX12
-            uint32_t c0, c1, c2, c3;
-            if (hi == 0) {
-                c0 = u0 & 0x07070707u;
-                c1 = (u0 >> 3) & 0x07070707u;
-                c2 = u2 & 0x07070707u;
-                c3 = (u2 >> 3) & 0x07070707u;
-            } else {
-                c0 = u1 & 0x07070707u;
-                c1 = (u1 >> 3) & 0x07070707u;
-                c2 = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
-                c3 = ((u2 >> 6) & 0x03030303u) | ((u1 >> 5) & 0x04040404u);
-            }
+            // hi = 0: weights 0..7 and 16..23 are the low fields of u0 and u2. hi = 1: 8..15 are u1's, 24..31 take their low
+            // two bits from the top of u0 / u2 and the third from the top of u1. Selected per lane, without a branch.
+            const uint32_t ua = hi ? u1 : u0;
+            const uint32_t ub = hi ? u1 : u2;
+            const uint32_t c0 = ua & 0x07070707u;
+            const uint32_t c1 = (ua >> 3) & 0x07070707u;
+            const uint32_t c2 = (((hi ? u0 : u2) >> (hi ? 6 : 0)) & 0x03030303u) | ((ub >> (hi ? 4 : 0)) & 0x04040404u);
+            const uint32_t c3 = ((u2 >> (hi ? 6 : 3)) & 0x03030303u) | ((ub >> (hi ? 5 : 3)) & 0x04040404u);
             accum_pair16<NT, false>(acc, s_xq, s_dx, s_xs16, ib, l16, hi,
                 WmmaS8::pack2(hip_dev::rp_q3_unpack4(c0), hip_dev::rp_q3_unpack4(c1)), dl0, 0.0f,
                 WmmaS8::pack2(hip_dev::rp_q3_unpack4(c2), hip_dev::rp_q3_unpack4(c3)), dl1, 0.0f);
@@ -1180,7 +1213,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
     constexpr int W_WORDS = (BBYTES + 3) / 4;
     constexpr int W_STRIDE = W_WORDS | 1;  // ODD uint32 stride -> ZERO LDS bank conflicts!
     const int T_cur = min(T_TILE, T - t_base);
-    if (T_cur <= 0) return;
+    if (T_cur <= 0 || static_cast<int>(blockIdx.x) * BN >= N) return;  // past N: pad_grid's empty blocks
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int wave = tid >> 5;
@@ -1200,13 +1233,13 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
     const size_t rbytes = static_cast<size_t>(chunks) * static_cast<size_t>(BBYTES);
     const Q81Block* xq_tile = xq + static_cast<size_t>(t_base) * static_cast<size_t>(nb32);
 
-    // Precompute clamped row pointers ONCE outside K-loop (0 branches, 0 64-bit muls inside K-loop!).
-    const uint8_t* w_ptrs[8];
+    // Clamped row offsets, once outside the K-loop. 32 bits: launch_q256 refuses a matrix of 4 GiB or more.
+    uint32_t w_off[8];
     const int r_sub = lane >> 4;
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
         const int g_row = min(n0 + p * 2 + r_sub, N - 1);
-        w_ptrs[p] = weights + static_cast<size_t>(g_row) * rbytes;
+        w_off[p] = static_cast<uint32_t>(g_row) * static_cast<uint32_t>(rbytes) + static_cast<uint32_t>(l16 * 4);
     }
 
     constexpr int XS32_R = Quant256Traits<QT>::kNeedsXs32 ? 8 : 1;
@@ -1216,6 +1249,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
     __shared__ float s_xs32[XS32_R][T_TILE];
     __shared__ float s_xs16[XS16_R][T_TILE];
     __shared__ alignas(4) uint32_t s_w[NWAVES][16][W_STRIDE];
+    __shared__ uint32_t s_iq[IqTable<QT>::kEntries + 1];
 
     f32x8_t acc[NT];
 #pragma unroll
@@ -1262,8 +1296,11 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
     };
 
     if (ch_start < ch_end) {
+        if constexpr (IqTable<QT>::kEntries > 0) {
+            for (int i = tid; i < IqTable<QT>::kEntries; i += THREADS) s_iq[i] = iq_table_entry<QT>(i);
+        }
         WaveWeightBuf<BBYTES> wbuf;
-        prefetch_wave_weights<BBYTES>(wbuf, w_ptrs, static_cast<size_t>(ch_start) * static_cast<size_t>(BBYTES), lane);
+        prefetch_wave_weights<BBYTES>(wbuf, weights + static_cast<size_t>(ch_start) * BBYTES, w_off, lane);
         stage_xq(ch_start);
         commit_wave_weights<BBYTES, W_STRIDE>(s_w[wave], wbuf, lane);
         hip_dev::lds_barrier();
@@ -1272,10 +1309,10 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
             const bool has_next = (ch + 1 < ch_end);
             if (has_next) {
                 // Issue NEXT superblock's 16-row GDDR6 fetch into registers BEFORE WMMA compute!
-                prefetch_wave_weights<BBYTES>(wbuf, w_ptrs, static_cast<size_t>(ch + 1) * static_cast<size_t>(BBYTES), lane);
+                prefetch_wave_weights<BBYTES>(wbuf, weights + static_cast<size_t>(ch + 1) * BBYTES, w_off, lane);
             }
             eval_sb256_lds<QT, NT>(reinterpret_cast<const uint8_t*>(s_w[wave][l16]),
-                                   acc, s_xq, s_dx, s_xs32, s_xs16, l16, hi);
+                                   acc, s_xq, s_dx, s_xs32, s_xs16, s_iq, l16, hi);
             if (has_next) {
                 hip_dev::lds_barrier();
                 stage_xq(ch + 1);
@@ -1327,7 +1364,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q8_0(
     constexpr int W_STRIDE = 35;     // ODD -> ZERO LDS bank conflicts!
     constexpr int XQ_ROW = K_STEP * 32 + 8;  // 136 B = 17 uint2 -> ZERO bank conflicts!
     const int T_cur = min(T_TILE, T - t_base);
-    if (T_cur <= 0) return;
+    if (T_cur <= 0 || static_cast<int>(blockIdx.x) * BN >= N) return;  // past N: pad_grid's empty blocks
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int wave = tid >> 5;
@@ -1345,11 +1382,11 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q8_0(
     const int b_end   = SPLIT_K ? ((nb32 * (split_id + 1)) / n_splits) : nb32;
     const size_t rbytes = static_cast<size_t>(nb32) * 34u;
     const Q81Block* xq_tile = xq + static_cast<size_t>(t_base) * static_cast<size_t>(nb32);
-    const uint8_t* w_ptrs[8];
+    uint32_t w_off[8];
     const int r_sub = lane >> 4;
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
-        w_ptrs[p] = weights + static_cast<size_t>(min(n0 + p * 2 + r_sub, N - 1)) * rbytes;
+        w_off[p] = static_cast<uint32_t>(min(n0 + p * 2 + r_sub, N - 1)) * static_cast<uint32_t>(rbytes) + static_cast<uint32_t>(l16 * 4);
     }
 
     __shared__ alignas(8) int8_t s_xq[T_TILE][XQ_ROW];
@@ -1384,8 +1421,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q8_0(
             }
         }
         if (b_cnt == K_STEP) {
-            stage_wave_weights_ptrs<W_BYTES, W_STRIDE>(s_w[wave], w_ptrs,
-                                                       static_cast<size_t>(b0) * 34u, lane);
+            stage_wave_weights<W_BYTES, W_STRIDE>(s_w[wave], weights + static_cast<size_t>(b0) * 34u, w_off, lane);
         } else {
             const int r_sub = lane >> 4, w_col = lane & 15;
             const int cur_bytes = b_cnt * 34;
@@ -1429,13 +1465,13 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q8_0(
                 const int tok_row = nt * 16 + l16;
                 const s8_frag_t ax0 = WmmaS8::load_lds(&s_xq[tok_row][sb * 32 + 0], hi);
                 const s8_frag_t ax1 = WmmaS8::load_lds(&s_xq[tok_row][sb * 32 + 16], hi);
-                i32x8_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
+                i32x8_t dot = wmma_acc0();
                 dot = WmmaS8::mma(ax0, bw0, dot);
                 dot = WmmaS8::mma(ax1, bw1, dot);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int tm = nt * 16 + wmma_d_row(i, hi);
-                    acc[nt][i] = fmaf(dw * s_dx[sb][tm], static_cast<float>(dot[i]), acc[nt][i]);
+                    acc[nt][i] = fmaf(dw * s_dx[sb][tm], wmma_f32(dot[i]), acc[nt][i]);
                 }
             }
         }
@@ -1480,7 +1516,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(
     constexpr int W_BYTES = K_STEP * BBYTES;
     constexpr int W_STRIDE = ((W_BYTES + 3) / 4) | 1;  // ODD -> ZERO LDS bank conflicts!
     const int T_cur = min(T_TILE, T - t_base);
-    if (T_cur <= 0) return;
+    if (T_cur <= 0 || static_cast<int>(blockIdx.x) * BN >= N) return;  // past N: pad_grid's empty blocks
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int wave = tid >> 5;
@@ -1499,11 +1535,11 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(
     const int b64_end   = SPLIT_K ? ((nb64 * (split_id + 1)) / n_splits) : nb64;
     const size_t rbytes = static_cast<size_t>(nb64) * static_cast<size_t>(BBYTES);
     const Q81Block* xq_tile = xq + static_cast<size_t>(t_base) * static_cast<size_t>(nb32);
-    const uint8_t* w_ptrs[8];
+    uint32_t w_off[8];
     const int r_sub = lane >> 4;
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
-        w_ptrs[p] = weights + static_cast<size_t>(min(n0 + p * 2 + r_sub, N - 1)) * rbytes;
+        w_off[p] = static_cast<uint32_t>(min(n0 + p * 2 + r_sub, N - 1)) * static_cast<uint32_t>(rbytes) + static_cast<uint32_t>(l16 * 4);
     }
 
     __shared__ alignas(8) int8_t s_xq[T_TILE][kXqRowBytes];
@@ -1539,8 +1575,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(
             }
         }
         if (cnt64 == K_STEP) {
-            stage_wave_weights_ptrs<W_BYTES, W_STRIDE>(s_w[wave], w_ptrs,
-                                                       static_cast<size_t>(b64_0) * static_cast<size_t>(BBYTES), lane);
+            stage_wave_weights<W_BYTES, W_STRIDE>(s_w[wave], weights + static_cast<size_t>(b64_0) * static_cast<size_t>(BBYTES), w_off, lane);
         } else {
             const int r_sub = lane >> 4, w_col = lane & 15;
             const int cur_bytes = cnt64 * BBYTES;
@@ -1580,12 +1615,12 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(
                     for (int nt = 0; nt < NT; ++nt) {
                         const int tok_row = nt * 16 + l16;
                         const s8_frag_t ax = WmmaS8::load_lds(&s_xq[tok_row][k_off], hi);
-                        i32x8_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
+                        i32x8_t dot = wmma_acc0();
                         dot = WmmaS8::mma(ax, bw, dot);
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const int tm = nt * 16 + wmma_d_row(i, hi);
-                            acc[nt][i] = fmaf(dw * s_dx[sb32][tm], static_cast<float>(dot[i]), acc[nt][i]);
+                            acc[nt][i] = fmaf(dw * s_dx[sb32][tm], wmma_f32(dot[i]), acc[nt][i]);
                         }
                     }
                 }
@@ -1622,13 +1657,13 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(
                         const int tok_row = nt * 16 + l16;
                         const s8_frag_t ax0 = WmmaS8::load_lds(&s_xq[tok_row][k_off + 0], hi);
                         const s8_frag_t ax1 = WmmaS8::load_lds(&s_xq[tok_row][k_off + 16], hi);
-                        i32x8_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
+                        i32x8_t dot = wmma_acc0();
                         dot = WmmaS8::mma(ax0, bw0, dot);
                         dot = WmmaS8::mma(ax1, bw1, dot);
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const int tm = nt * 16 + wmma_d_row(i, hi);
-                            acc[nt][i] = fmaf(dw * s_dx[sb32][tm], static_cast<float>(dot[i]), acc[nt][i]);
+                            acc[nt][i] = fmaf(dw * s_dx[sb32][tm], wmma_f32(dot[i]), acc[nt][i]);
                         }
                     }
                 }
@@ -1678,7 +1713,9 @@ __global__ void __launch_bounds__(256) k_hip_splitk_reduce(
 //    Vectorized 128-bit LDS loads (4x faster prefill!), ZERO rocBLAS!
 // ============================================================================
 
-template <bool IsBF16>
+// PadRows (M not a multiple of 64): rows past M read row M - 1 again, so the last tile keeps the 128-bit loads;
+// the store below drops those rows.
+template <bool IsBF16, bool PadRows = false>
 __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64(
     const uint16_t* __restrict__ A,
     const uint16_t* __restrict__ B,
@@ -1711,16 +1748,17 @@ __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64(
     // 128 threads: r_off = tid >> 3 (0..15), c_off = (tid & 7) << 3 (0..56 -> 8 elems = uint4!).
     const int r_off = tid >> 3;
     const int c_off = (tid & 7) << 3;
-    const bool m_full = (bm + BM <= M);
+    const bool m_full = PadRows || (bm + BM <= M);
+    const auto a_row = [&](int r) { return static_cast<size_t>(PadRows ? min(bm + r + r_off, M - 1) : bm + r + r_off); };
     const bool n_full = (bn + BN <= N);
 
     for (int k0 = 0; k0 < K; k0 += BK) {
         const bool k_full = (k0 + BK <= K);
         if (m_full && k_full) {
-            const uint4 a0 = __ldg(reinterpret_cast<const uint4*>(A + static_cast<size_t>(bm + 0  + r_off) * K + k0 + c_off));
-            const uint4 a1 = __ldg(reinterpret_cast<const uint4*>(A + static_cast<size_t>(bm + 16 + r_off) * K + k0 + c_off));
-            const uint4 a2 = __ldg(reinterpret_cast<const uint4*>(A + static_cast<size_t>(bm + 32 + r_off) * K + k0 + c_off));
-            const uint4 a3 = __ldg(reinterpret_cast<const uint4*>(A + static_cast<size_t>(bm + 48 + r_off) * K + k0 + c_off));
+            const uint4 a0 = __ldg(reinterpret_cast<const uint4*>(A + a_row(0) * K + k0 + c_off));
+            const uint4 a1 = __ldg(reinterpret_cast<const uint4*>(A + a_row(16) * K + k0 + c_off));
+            const uint4 a2 = __ldg(reinterpret_cast<const uint4*>(A + a_row(32) * K + k0 + c_off));
+            const uint4 a3 = __ldg(reinterpret_cast<const uint4*>(A + a_row(48) * K + k0 + c_off));
             *reinterpret_cast<uint4*>(&sA[0  + r_off][c_off]) = a0;
             *reinterpret_cast<uint4*>(&sA[16 + r_off][c_off]) = a1;
             *reinterpret_cast<uint4*>(&sA[32 + r_off][c_off]) = a2;
@@ -1799,6 +1837,71 @@ __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64(
             }
         }
     }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)ldc; (void)alpha;
+#endif
+}
+
+// RDNP4 prompts: 128 x 128 per workgroup, 8 waves of 32 (tokens) x 64 (rows), the next 64 columns fetched while these are
+// multiplied. Same sums in the same order as k_hip_wmma_dense_64x64, so the same bits. K must be a multiple of 64.
+__global__ void __launch_bounds__(256) k_hip_wmma_dense_128x128(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, float* __restrict__ C,
+    int M, int N, int K, int ldc, float alpha) {
+#if GLIMMER_HIP_HAS_WMMA
+    constexpr int BM = 128, BN = 128, BK = 64, STRIDE = BK + 8, ROWS = 32, NP = BM / ROWS;  // each lane fetches NP rows apart by ROWS
+    __shared__ alignas(16) uint16_t sA[BM][STRIDE];
+    __shared__ alignas(16) uint16_t sB[BN][STRIDE];
+    const int tid = static_cast<int>(threadIdx.x), wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int wm = (wave >> 1) * 32, wn = (wave & 1) * 64;
+    const int bm = static_cast<int>(blockIdx.y) * BM, bn = static_cast<int>(blockIdx.x) * BN;
+    f32x8_t acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i >> 2][i & 3] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    const int r_off = tid >> 3, c_off = (tid & 7) << 3;
+    const uint4* pa[NP]; const uint4* pb[NP];
+#pragma unroll
+    for (int i = 0; i < NP; ++i) pa[i] = reinterpret_cast<const uint4*>(A + static_cast<size_t>(min(bm + i * ROWS + r_off, M - 1)) * K + c_off);
+#pragma unroll
+    for (int i = 0; i < NP; ++i) pb[i] = reinterpret_cast<const uint4*>(B + static_cast<size_t>(min(bn + i * ROWS + r_off, N - 1)) * K + c_off);
+    uint4 a[NP], b[NP];
+    const auto fetch = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < NP; ++i) a[i] = __ldg(pa[i] + k0 / 8);
+#pragma unroll
+        for (int i = 0; i < NP; ++i) b[i] = __ldg(pb[i] + k0 / 8);
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < K; k0 += BK) {
+#pragma unroll
+        for (int i = 0; i < NP; ++i) *reinterpret_cast<uint4*>(&sA[i * ROWS + r_off][c_off]) = a[i];
+#pragma unroll
+        for (int i = 0; i < NP; ++i) *reinterpret_cast<uint4*>(&sB[i * ROWS + r_off][c_off]) = b[i];
+        hip_dev::lds_barrier();
+        if (k0 + BK < K) fetch(k0 + BK);
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            typename WmmaBF16::frag_t fa[2], fb[4];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) fa[i] = WmmaBF16::load_lds(&sA[wm + i * 16 + l16][kk], hi);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) fb[i] = WmmaBF16::load_lds(&sB[wn + i * 16 + l16][kk], hi);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i >> 2][i & 3] = WmmaBF16::mma(fa[i >> 2], fb[i & 3], acc[i >> 2][i & 3]);
+        }
+        hip_dev::lds_barrier();
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int gn = bn + wn + ni * 16 + l16;
+            if (gn < N) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int gm = bm + wm + mi * 16 + wmma_d_row(r, hi);
+                    if (gm < M) C[static_cast<size_t>(gm) * static_cast<size_t>(ldc) + gn] = alpha * acc[mi][ni][r];
+                }
+            }
+        }
 #else
     (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)ldc; (void)alpha;
 #endif
@@ -2021,6 +2124,7 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
                         float* splitk_scratch, size_t splitk_scratch_floats) {
     if ((K & 255) != 0) return false;
     const int chunks = K >> 8;
+    if (static_cast<uint64_t>(N) * chunks * Quant256Traits<QT>::kBlockBytes > UINT32_MAX) return false;
     const size_t total = static_cast<size_t>(T) * static_cast<size_t>(N);
 
     if (T <= 16) {
@@ -2049,15 +2153,27 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
             return true;
         }
         if (n_splits > 1) {
-            const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>(n_splits));
+            const dim3 grid = hip_compat::pad_grid((N + 63) / 64, 128, n_splits);
             k_hip_wmma_q256<QT, 1, 4, true, false><<<grid, 128, 0, stream>>>(W, X, splitk_scratch, K, N, T, 0, n_splits);
-            k_hip_splitk_reduce<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+            k_hip_splitk_reduce<<<hip_compat::pad_grid(static_cast<int>((total + 255) / 256), 256), 256, 0, stream>>>(
                 splitk_scratch, Y, static_cast<int>(total), n_splits);
             return true;
         }
         const dim3 grid(static_cast<unsigned>((N + 63) / 64));
         k_hip_wmma_q256<QT, 1, 4, false, FusedSiLUMul><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
         return true;
+    }
+    // RDNA4, T = 17..64 in one pass with bigger workgroups (RX 9060 XT: 15-35% faster than the slices below).
+    if constexpr (QT == 16 || QT == 17 || QT == 18 || QT == 21 || QT == 22 || QT == 51 || QT == 52 || QT == 53) {
+        if (N > 512 && hip_compat::device_is_rdna4()) {
+            if (T <= 32) {
+                k_hip_wmma_q256<QT, 2, 4, false, FusedSiLUMul><<<static_cast<unsigned>((N + 63) / 64), 128, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
+            } else {
+                constexpr int NW = (QT == 17 || QT == 22) ? 8 : 4;  // codebook in LDS: share it between more waves
+                k_hip_wmma_q256<QT, 4, NW, false, FusedSiLUMul><<<static_cast<unsigned>((N + NW * 16 - 1) / (NW * 16)), NW * 32, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
+            }
+            return true;
+        }
     }
     // T = 33..64: single-pass NT=4, NWAVES=2 (reads every weight matrix ONCE instead of TWICE -> ~2x Wide-64!).
     if constexpr (Quant256Traits<QT>::kAllowNt4) {
@@ -2129,6 +2245,7 @@ inline bool dispatch_int8_ex(
         case 8: {  // Q8_0
             if ((K & 31) != 0) return false;
             const int nb32 = K >> 5;
+            if (static_cast<uint64_t>(N) * nb32 * 34u > UINT32_MAX) return false;
             const size_t total = static_cast<size_t>(T) * static_cast<size_t>(N);
             int n_splits = 1;
             if (!FusedSiLUMul && T <= 16 && nb32 >= 64 && splitk_scratch != nullptr) {
@@ -2140,10 +2257,10 @@ inline bool dispatch_int8_ex(
                 }
             }
             if (n_splits > 1) {
-                const dim3 grid(static_cast<unsigned>((N + 31) / 32), static_cast<unsigned>(n_splits));
+                const dim3 grid = hip_compat::pad_grid((N + 31) / 32, 64, n_splits);
                 detail::k_hip_wmma_q8_0<1, 2, true, false><<<grid, 64, 0, stream>>>(
                     w, x, splitk_scratch, K, N, T, 0, n_splits);
-                detail::k_hip_splitk_reduce<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+                detail::k_hip_splitk_reduce<<<hip_compat::pad_grid(static_cast<int>((total + 255) / 256), 256), 256, 0, stream>>>(
                     splitk_scratch, Y_f32, static_cast<int>(total), n_splits);
                 return hipGetLastError() == hipSuccess;
             }
@@ -2168,6 +2285,7 @@ inline bool dispatch_int8_ex(
         case 42: {  // NVFP4 / Q2_0
             if ((K & 63) != 0) return false;
             const int nb64 = K >> 6;
+            if (static_cast<uint64_t>(N) * nb64 * 36u > UINT32_MAX) return false;
             const size_t total = static_cast<size_t>(T) * static_cast<size_t>(N);
             int n_splits = 1;
             if (!FusedSiLUMul && T <= 16 && nb64 >= 32 && splitk_scratch != nullptr) {
@@ -2179,10 +2297,10 @@ inline bool dispatch_int8_ex(
                 }
             }
             if (n_splits > 1) {
-                const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>(n_splits));
+                const dim3 grid = hip_compat::pad_grid((N + 63) / 64, 128, n_splits);
                 if (qtype == 40) detail::k_hip_wmma_q64<40, 1, 4, true, false><<<grid, 128, 0, stream>>>(w, x, splitk_scratch, K, N, T, 0, n_splits);
                 else             detail::k_hip_wmma_q64<42, 1, 4, true, false><<<grid, 128, 0, stream>>>(w, x, splitk_scratch, K, N, T, 0, n_splits);
-                detail::k_hip_splitk_reduce<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+                detail::k_hip_splitk_reduce<<<hip_compat::pad_grid(static_cast<int>((total + 255) / 256), 256), 256, 0, stream>>>(
                     splitk_scratch, Y_f32, static_cast<int>(total), n_splits);
                 return hipGetLastError() == hipSuccess;
             }
@@ -2261,8 +2379,14 @@ inline bool gemm_bf16(
             detail::k_hip_wmma_dense_smallm<true, 2><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
             return hipGetLastError() == hipSuccess;
         }
+        if (K % 64 == 0 && hip_compat::device_is_rdna4()) {
+            const dim3 wide(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((M + 127) / 128));
+            detail::k_hip_wmma_dense_128x128<<<wide, 256, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
+            return hipGetLastError() == hipSuccess;
+        }
         const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
-        detail::k_hip_wmma_dense_64x64<true><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
+        if (M % 64 != 0) detail::k_hip_wmma_dense_64x64<true, true><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
+        else             detail::k_hip_wmma_dense_64x64<true><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
         return hipGetLastError() == hipSuccess;
     }
     if (M <= 4) {

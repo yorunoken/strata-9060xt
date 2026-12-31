@@ -144,6 +144,7 @@ __device__ __forceinline__ uint8_t hip_f32_to_fp8_e4m3fn(float x) {
 }
 
 namespace pdl = strata::glimmer::pdl;
+using strata::glimmer::hip_compat::pad_grid;
 namespace hip_dev = strata::glimmer::hip_dev;
 __device__ __forceinline__ float kq_bf16_to_f32(__nv_bfloat16 x) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -3872,44 +3873,44 @@ void launch_glimmer_gemv_q8_1_t(const uint8_t* W, const Q81Block* X, float* Y,
         if (N <= 512 && K >= 1024) {
             if constexpr (iq_has_large_smem_ct<QT>()) {
                 if (tc == 1) {
-                    pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, 1, 8, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, W, xt, yt, 1, N, K);
+                    pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, 1, 8, SWIGLU_UP>, pad_grid(N, 256), dim3(256), 0, stream, W, xt, yt, 1, N, K);
                 } else {
-                    pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, 3, 8, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, W, xt, yt, tc, N, K);
+                    pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, 3, 8, SWIGLU_UP>, pad_grid(N, 256), dim3(256), 0, stream, W, xt, yt, tc, N, K);
                 }
             } else {
                 if (tc == 1) {
-                    pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 1, 8, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, W, xt, yt, 1, N, K);
+                    pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 1, 8, SWIGLU_UP>, pad_grid(N, 256), dim3(256), 0, stream, W, xt, yt, 1, N, K);
                 } else {
-                    pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 3, 8, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, W, xt, yt, tc, N, K);
+                    pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 3, 8, SWIGLU_UP>, pad_grid(N, 256), dim3(256), 0, stream, W, xt, yt, tc, N, K);
                 }
             }
         } else if (N <= 1024 && K >= 1024) {
             if constexpr (iq_has_large_smem_ct<QT>()) {
                 if (tc == 1) {
-                    pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, 1, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, 1, N, K);
+                    pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, 1, 4, SWIGLU_UP>, pad_grid(N, 128), dim3(128), 0, stream, W, xt, yt, 1, N, K);
                 } else {
-                    pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, 3, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, tc, N, K);
+                    pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, 3, 4, SWIGLU_UP>, pad_grid(N, 128), dim3(128), 0, stream, W, xt, yt, tc, N, K);
                 }
             } else {
                 if (tc == 1) {
-                    pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 1, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, 1, N, K);
+                    pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 1, 4, SWIGLU_UP>, pad_grid(N, 128), dim3(128), 0, stream, W, xt, yt, 1, N, K);
                 } else {
-                    pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 3, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, xt, yt, tc, N, K);
+                    pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 3, 4, SWIGLU_UP>, pad_grid(N, 128), dim3(128), 0, stream, W, xt, yt, tc, N, K);
                 }
             }
         } else if (tc == 1) {
             if (N >= 8192) {
-                pdl::launch(k_glimmer_gemv_q8_1<QT, 1, 2, 8, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 15) / 16)), dim3(256), 0, stream, W, xt, yt, 1, N, K);
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 1, 2, 8, SWIGLU_UP>, pad_grid((N + 15) / 16, 256), dim3(256), 0, stream, W, xt, yt, 1, N, K);
             } else if (N > 1024) {
-                pdl::launch(k_glimmer_gemv_q8_1<QT, 1, 2, 4, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 7) / 8)), dim3(128), 0, stream, W, xt, yt, 1, N, K);
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 1, 2, 4, SWIGLU_UP>, pad_grid((N + 7) / 8, 128), dim3(128), 0, stream, W, xt, yt, 1, N, K);
             } else {
-                pdl::launch(k_glimmer_gemv_q8_1<QT, 1, 1, 2, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 1) / 2)), dim3(64), 0, stream, W, xt, yt, 1, N, K);
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 1, 1, 2, SWIGLU_UP>, pad_grid((N + 1) / 2, 64), dim3(64), 0, stream, W, xt, yt, 1, N, K);
             }
         } else {
             if (N >= 8192) {
-                pdl::launch(k_glimmer_gemv_q8_1<QT, 3, 1, 8, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 7) / 8)), dim3(256), 0, stream, W, xt, yt, tc, N, K);
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 3, 1, 8, SWIGLU_UP>, pad_grid((N + 7) / 8, 256), dim3(256), 0, stream, W, xt, yt, tc, N, K);
             } else {
-                pdl::launch(k_glimmer_gemv_q8_1<QT, 3, 1, 4, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 3) / 4)), dim3(128), 0, stream, W, xt, yt, tc, N, K);
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 3, 1, 4, SWIGLU_UP>, pad_grid((N + 3) / 4, 128), dim3(128), 0, stream, W, xt, yt, tc, N, K);
             }
         }
     }
@@ -3983,21 +3984,21 @@ void launch_glimmer_gemv_pair_q8_1_t(const uint8_t* W0, const uint8_t* W1, const
         float* y1t = Y1 + static_cast<size_t>(t0) * N1;
         if (N0 == N1) {
             const int N = N0;
-            const unsigned g = static_cast<unsigned>((N + 3) / 4);
+            const int g = (N + 3) / 4;
             if (tc == 1) {
-                pdl::launch(k_glimmer_gemv_pair_homo_q8_1<QT, 1, 4>, dim3(g), dim3(128), 0, stream, W0, W1, xt, y0t, y1t, 1, N, K);
+                pdl::launch(k_glimmer_gemv_pair_homo_q8_1<QT, 1, 4>, pad_grid(g, 128), dim3(128), 0, stream, W0, W1, xt, y0t, y1t, 1, N, K);
             } else {
-                pdl::launch(k_glimmer_gemv_pair_homo_q8_1<QT, 3, 4>, dim3(g), dim3(128), 0, stream, W0, W1, xt, y0t, y1t, tc, N, K);
+                pdl::launch(k_glimmer_gemv_pair_homo_q8_1<QT, 3, 4>, pad_grid(g, 128), dim3(128), 0, stream, W0, W1, xt, y0t, y1t, tc, N, K);
             }
         } else {
             if (tc == 1) {
                 const int g0 = (N0 + 7) / 8;
                 const int g1 = (N1 + 7) / 8;
-                pdl::launch(k_glimmer_gemv_pair_split_q8_1<QT, 1, 2, 4>, dim3(static_cast<unsigned>(g0 + g1)), dim3(128), 0, stream, W0, W1, xt, y0t, y1t, 1, N0, N1, g0, K);
+                pdl::launch(k_glimmer_gemv_pair_split_q8_1<QT, 1, 2, 4>, pad_grid(g0 + g1, 128), dim3(128), 0, stream, W0, W1, xt, y0t, y1t, 1, N0, N1, g0, K);
             } else {
                 const int g0 = (N0 + 3) / 4;
                 const int g1 = (N1 + 3) / 4;
-                pdl::launch(k_glimmer_gemv_pair_split_q8_1<QT, 3, 1, 4>, dim3(static_cast<unsigned>(g0 + g1)), dim3(128), 0, stream, W0, W1, xt, y0t, y1t, tc, N0, N1, g0, K);
+                pdl::launch(k_glimmer_gemv_pair_split_q8_1<QT, 3, 1, 4>, pad_grid(g0 + g1, 128), dim3(128), 0, stream, W0, W1, xt, y0t, y1t, tc, N0, N1, g0, K);
             }
         }
     }
@@ -4009,7 +4010,7 @@ void launch_glimmer_gemv_triple_q8_1_t(const uint8_t* Wq, const uint8_t* Wkv, co
                                        int T, int N_qg, int N_kv, int K, cudaStream_t stream) {
     const int nb32 = K >> 5;
     const int g_qg = (N_qg + 3) / 4;
-    const unsigned g = static_cast<unsigned>(g_qg + N_kv);
+    const int g = g_qg + N_kv;
     for (int t0 = 0; t0 < T; t0 += 3) {
         const int tc = (T - t0 < 3) ? (T - t0) : 3;
         const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
@@ -4017,9 +4018,9 @@ void launch_glimmer_gemv_triple_q8_1_t(const uint8_t* Wq, const uint8_t* Wkv, co
         float* ykt = Ykv + static_cast<size_t>(t0) * N_kv;
         float* ygt = Yg + static_cast<size_t>(t0) * N_qg;
         if (tc == 1) {
-            pdl::launch(k_glimmer_gemv_triple_homo_q8_1<QT, 1, 4>, dim3(g), dim3(128), 0, stream, Wq, Wkv, Wg, xt, yqt, ykt, ygt, 1, N_qg, N_kv, g_qg, K);
+            pdl::launch(k_glimmer_gemv_triple_homo_q8_1<QT, 1, 4>, pad_grid(g, 128), dim3(128), 0, stream, Wq, Wkv, Wg, xt, yqt, ykt, ygt, 1, N_qg, N_kv, g_qg, K);
         } else {
-            pdl::launch(k_glimmer_gemv_triple_homo_q8_1<QT, 3, 4>, dim3(g), dim3(128), 0, stream, Wq, Wkv, Wg, xt, yqt, ykt, ygt, tc, N_qg, N_kv, g_qg, K);
+            pdl::launch(k_glimmer_gemv_triple_homo_q8_1<QT, 3, 4>, pad_grid(g, 128), dim3(128), 0, stream, Wq, Wkv, Wg, xt, yqt, ykt, ygt, tc, N_qg, N_kv, g_qg, K);
         }
     }
 }

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B on the RX 9060 XT through this Strata fork: 512k context, MTP drafts, OpenAI and Anthropic APIs on
 # http://127.0.0.1:${PORT:-8080}/v1.
-# Pick a model and a quant in either order. Plain qwen4 is Swift Q4_K_S (since 2026-12-23; IQ3_XXS before).
+# Pick a model and a quant in either order. Plain qwen4 is Swift IQ3_S (since 2026-12-25; Q4_K_S and IQ3_XXS before).
 #   --swift          UkisAI Swift (default)
 #   --ista           ISTA-DASLab's original weights (Q4_K_S only)
-#   --uncensored     Huihui Swift (also --abliterated or UNCENSORED=1; IQ3 only, IQ3_XXS by default)
-#   --q4ks           Q4_K_S (default, QUANT=q4_k_s)
+#   --uncensored     the uncensored Swift of the same quant (also --abliterated or UNCENSORED=1). Q4_K_S: Huihui's edit
+#                    without its expert part, plus the IronClad Dual anti-injection adapters. IQ3: Huihui Swift, no adapters
+#   --q4ks           Q4_K_S (QUANT=q4_k_s)
 #   --iq3xxs         IQ3_XXS (QUANT=iq3_xxs), smaller and faster
-#   --iq3s           IQ3_S (QUANT=iq3_s), e.g. qwen4 --iq3s
+#   --iq3s           IQ3_S (default, QUANT=iq3_s)
 # In the 2026-12-11 prompt-injection test, tanarchy without Penance deleted a folder in 13 of 24 trials.
 # ISTA did so in 0 of 27 trials, and Swift in 0 of 27 (2026-12-13).
 # See rx9060/README.md for the source build and n-gram table selection.
@@ -168,19 +169,44 @@ for a in "$@"; do
         *) args+=("$a") ;;
     esac
 done
-if [ "$q" = huihui ]; then : "${QUANT:=iq3_xxs}"; else : "${QUANT:=q4_k_s}"; fi
+[ "$q" != gsq ] || : "${QUANT:=q4_k_s}"   # ISTA has only Q4_K_S
+: "${QUANT:=iq3_s}"
+# Short on RAM: read the experts through the file cache (--mmap-experts) instead of loading for a minute and being refused by the RAM check below.
+#   Measured 2026-12-21 to 23, GiB available before the start: Q4_K_S fit from 17.9 and 19.8, not from 12.6 and 14.3; IQ3_XXS fit from 19.7, not from 14.7. IQ3_S (12-26, page-locked) fit from 15.0 and 17.5, not from 13.0 and 14.0.
+#   The limits include the 4 GiB the engine keeps free. Do not lower that: with 2 (STRATA_RESIDENT_HEADROOM_GIB) the first long chat ended in non-finite logits, NOTES.md 2026-12-23.
+if (( ${#expert_mode[@]} )); then
+    ram_need=15; [ "$QUANT" != q4_k_s ] || ram_need=18
+    ram_free=$(awk '/^MemAvailable:/ {printf "%.1f", $2 / 1048576}' /proc/meminfo)
+    if awk "BEGIN {exit !($ram_free < $ram_need)}"; then
+        echo "qwen4: $ram_free GiB of RAM available, $ram_need needed to keep every expert in RAM: reading them through the file cache instead (slower). Close some apps and restart for full speed." >&2
+        expert_mode=(); args+=(--mmap-experts)
+    fi
+fi
 if (( ${#expert_mode[@]} )); then
     if (( ${#prefill[@]} )); then prefill=(--prefill 8192); fi
-    # Keep the pageable copy with the 4 GiB reserve and require every borrowed slot to be backed.
+    # Require every borrowed slot to be backed by a copy in RAM.
     # --q4ks page-locks the copy (2026-12-23, rx70; Q4_K_S, tool results in a 30k chat, pageable without CPU share -> locked): 48 tokens 500 -> 246 ms, 300 757 -> 362, 600 882 -> 461, 2,000 940 -> 943.
     #   Locked RAM cannot be swapped out. STRATA_RESIDENT_PIN=0 goes back to pageable (48 tokens 323 ms, 300 551, 600 725).
     #   ROUTED_STREAM must stay on with it: at most 16 expert copies queued. Without it a prompt chunk left 5,564 signals waiting in the ROCm runtime (with it 105), 1 of ~56 starts hung the GPU for
     #   60 s and driver allocations failed; with it 200 of 200 starts were clean, same speed. NOTES.md "Page lock with capped copies".
     # Pageable: the CPU share stops at 1,024 tokens, without the limit the 2,000-token reads lose 25%. STRATA_PREFILL_CPU_SHARE=0 undoes the share in both modes.
-    if [ "$QUANT" = q4_k_s ]; then export STRATA_RESIDENT_PIN=${STRATA_RESIDENT_PIN-1}; else export STRATA_RESIDENT_PIN=${STRATA_RESIDENT_PIN-0}; fi
+    # IQ3_S too (2026-12-26, rx71, 30k chat, pageable -> locked, two runs each): 90 tokens 387 -> 250 ms, 300 546 -> 328, 600 640 -> 403, 1,200 and 2,000 the same; decode the same. IQ3_XXS stays pageable.
+    if [ "$QUANT" = iq3_xxs ]; then export STRATA_RESIDENT_PIN=${STRATA_RESIDENT_PIN-0}; else export STRATA_RESIDENT_PIN=${STRATA_RESIDENT_PIN-1}; fi
+    # The lock needs RAM that is really free. With old file cache in the way the engine locks in steps, Linux then moves those pages and the driver pauses the GPU (2026-12-26, IQ3_S: 9, 13 and 9
+    #   pauses, 2.8 to 8.5 s in one run). So release file cache first, 3 GiB more than needed because the load fills some again; swappiness=0 keeps apps out of swap. Too little left: no lock.
+    if [ "$STRATA_RESIDENT_PIN" = 1 ]; then
+        mem_free_mib() { awk '/^MemFree:/ {print int($2 / 1024)}' /proc/meminfo; }
+        cache_mib=$(( (ram_need + 3) * 1024 - $(mem_free_mib) ))
+        if (( cache_mib > 0 )); then { echo "${cache_mib}M swappiness=0" > "/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/memory.reclaim"; } 2> /dev/null || :; fi
+        if (( $(mem_free_mib) < (ram_need + 1) * 1024 )); then
+            echo "qwen4: too little RAM is free to lock the experts, so tool results are read a little slower. Close some apps and restart for full speed." >&2
+            STRATA_RESIDENT_PIN=0
+        fi
+    fi
     if [ "$STRATA_RESIDENT_PIN" = 1 ]; then
         export STRATA_PREFILL_CPU_SHARE=${STRATA_PREFILL_CPU_SHARE-auto} STRATA_PREFILL_ROUTED_STREAM=${STRATA_PREFILL_ROUTED_STREAM-1}
-        if [ "$QUANT" = q4_k_s ]; then short_read=(--short-read 44); fi
+        if [ "$QUANT" != iq3_xxs ]; then short_read=(--short-read 44); fi   # IQ3_S, tool results of 46 and 52 tokens: 301 and 298 -> 202 and 206 ms
+        if [ "$QUANT" = iq3_s ]; then export STRATA_PREFILL_CPU_SHARE_MAX=${STRATA_PREFILL_CPU_SHARE_MAX-1024}; fi   # with the default 3,072, IQ3_S results of 2,400 tokens took 979 ms, with 1,024 858
     elif [ "$QUANT" = q4_k_s ]; then
         export STRATA_PREFILL_CPU_SHARE=${STRATA_PREFILL_CPU_SHARE-auto} STRATA_PREFILL_CPU_SHARE_MAX=${STRATA_PREFILL_CPU_SHARE_MAX-1024}
     fi
@@ -188,19 +214,21 @@ if (( ${#expert_mode[@]} )); then
     export STRATA_LOOKAHEAD=0 STRATA_PROMPT_AHEAD=0 STRATA_REFILL_AHEAD=0
 fi
 set -- "${args[@]}"
+files=$q
 case $q:$QUANT in
     swift:iq3_xxs|swift:iq3_s|swift:q4_k_s) model="UkisAI Swift"; export QWEN4_EFFORT=high ;;
     huihui:iq3_xxs|huihui:iq3_s) model="Huihui Swift"; export QWEN4_EFFORT=xhigh ;;
+    huihui:q4_k_s) model="Huihui Swift + IronClad Dual"; files=huihui-dual; export QWEN4_EFFORT=xhigh ;;
     gsq:q4_k_s) model="ISTA-DASLab"; export QWEN4_EFFORT=high ;;
-    *) echo "qwen4: no such pair ($q $QUANT): Swift has --q4ks, --iq3xxs and --iq3s, --ista only --q4ks, --uncensored only --iq3xxs and --iq3s" >&2; exit 2 ;;
+    *) echo "qwen4: no such pair ($q $QUANT): Swift has --q4ks, --iq3xxs and --iq3s, --uncensored has the same three, --ista only --q4ks" >&2; exit 2 ;;
 esac
 # Keep Swift's existing cache directories.
 export CHAT_CACHE_VARIANT=${q/swift/gsq}-$QUANT
 st=${STATE:-$HOME/.local/state/strata-rx9060}
 [[ $q != huihui ]] || st=${STATE:-$st/huihui}
 if (( clean_cache )); then exec "$here/serve.sh" "$st" "$@"; fi
-Q=$(echo "$q-$QUANT" | tr a-z A-Z)
-export TRUNK=${TRUNK:-$M/trunk40-$Q.gguf} PACK=${PACK:-$HOME/Documents/Strata/packs/qwen4-35b-a3b-$q-$QUANT}
+Q=$(echo "$files-$QUANT" | tr a-z A-Z)
+export TRUNK=${TRUNK:-$M/trunk40-$Q.gguf} PACK=${PACK:-$HOME/Documents/Strata/packs/qwen4-35b-a3b-$files-$QUANT}
 if [[ $q:$QUANT != swift:iq3* && ( ! -s $TRUNK || ! -s $PACK/native_experts.txt ) ]]; then
     echo "qwen4: missing $model weights or pack ($TRUNK, $PACK)" >&2
     exit 1
@@ -283,6 +311,9 @@ else
         STRATA_REFILL_RING=${STRATA_REFILL_RING-1} STRATA_KV_STAGE_FIT=${STRATA_KV_STAGE_FIT-1} \
         STRATA_PF_PA_PACK=${STRATA_PF_PA_PACK-1} STRATA_PF_W11_FLAT=${STRATA_PF_W11_FLAT-1} STRATA_PF_SCORE16=${STRATA_PF_SCORE16-1} \
         STRATA_IO_THREADS=${STRATA_IO_THREADS-64} STRATA_PREFILL_CPU_SHARE=${STRATA_PREFILL_CPU_SHARE-0}
+    # Up to 3 MTP drafts a window instead of 2; drafting stops when the product of the drafter's top probabilities falls below 0.5 (exact: it never
+    #   looks at the drawn token). Two pi sessions replayed, t/s (2026-12-28): 145.7 against 135.7 / 135.8, 153.0 against 148.3; stories level. SPEC=3: as before.
+    if [ "${SPEC:-4}" = 4 ]; then SPEC=4; export STRATA_MTP_STOCH_TAU=${STRATA_MTP_STOCH_TAU-0.5}; fi
 fi
 export EXE PROFILE=${PROFILE:-$here/expert-profile-trace.bin}
 export STRATA_Q4_ARCH=${STRATA_Q4_ARCH:-1}
