@@ -481,8 +481,13 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     }
     const uint64_t g = (uint64_t) gran;
 #endif
-    const uint64_t total = (want + g - 1) / g * g;
-    seg_ = (int64_t) (((uint64_t) seg_req_ + g - 1) / g * g);
+    // Equal segments, the last no shorter than the rest: ROCm 7.2.4's hipMemSetAccess refuses a segment whose size
+    // differs from the first one mapped in the range (hipErrorInvalidValue, RX 9060 XT, 2026-12-30), so a short tail
+    // failed every --vram-elastic start. n segments of the asked size or a little less; at most n * g bytes more.
+    const uint64_t want_g = (want + g - 1) / g * g, seg_g = ((uint64_t) seg_req_ + g - 1) / g * g;
+    const uint64_t nseg = (want_g + seg_g - 1) / seg_g;
+    seg_ = (int64_t) (((want_g + nseg - 1) / nseg + g - 1) / g * g);
+    const uint64_t total = nseg * (uint64_t) seg_;
 #if defined(STRATA_USE_HIP)
     void* addr = nullptr;
     const hipError_t status = hipMemAddressReserve(&addr, (size_t) total, 0, nullptr, 0);
